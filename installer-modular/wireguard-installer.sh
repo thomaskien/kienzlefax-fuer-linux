@@ -297,17 +297,6 @@ persist_kienzlefax_phone_transport() {
     echo "KienzleFax-Telefoniewerte dauerhaft gespeichert: $KFX_ENVFILE"
 }
 
-active_channel_count() {
-    local out count
-
-    command -v asterisk >/dev/null 2>&1 || die "Asterisk-Befehl nicht gefunden."
-    out="$(asterisk -rx "core show channels concise" 2>/dev/null)" \
-        || die "Aktive Asterisk-Kanaele konnten nicht sicher ermittelt werden."
-    count="$(awk 'NF {count++} END {print count+0}' <<< "$out")"
-    [[ "$count" =~ ^[0-9]+$ ]] || count=0
-    printf '%s' "$count"
-}
-
 wait_for_asterisk_cli() {
     local timeout="${1:-90}"
     local waited=0
@@ -347,7 +336,7 @@ restart_asterisk_for_wireguard() {
     local wg_ip="$1"
     local sip_port="$2"
 
-    info "Asterisk wird fuer die neue WireGuard-Bindung kontrolliert neu gestartet."
+    info "Neustart für die neue WireGuard-Bindung. Aktive Verbindungen werden getrennt."
     systemctl restart asterisk
     wait_for_asterisk_cli 90 || die "Asterisk CLI ist nach dem Neustart nicht bereit."
     asterisk -rx "pjsip show transport transport-kfx-phone" >/dev/null 2>&1 \
@@ -370,7 +359,7 @@ replace_asterisk_transport() {
         die "Abschnitt [transport-kfx-phone] wurde in $file nicht gefunden."
     fi
 
-    local backup="${file}.backup-$(date +%Y%m%d-%H%M%S)"
+    local backup="$5"
     cp -a "$file" "$backup"
 
     python3 - "$file" "$wg_ip" "$wg_net" "$sip_port" <<'PY'
@@ -430,7 +419,6 @@ main() {
     local sip_port
     local rtp_range
     local peer_count
-    local active_channels
     local asterisk_transport_switched=0
 
     read -r -p "Öffentliche IPv4-Adresse oder DNS-Name des VPS: " endpoint
@@ -603,24 +591,22 @@ EOF
     echo
 
     if ask_yes_no "Abschnitt [transport-kfx-phone] auf WireGuard umstellen?" "j"; then
-        local asterisk_file
+        local asterisk_file transport_backup
         asterisk_file="$(ask_value "Asterisk-Datei" "$DEFAULT_ASTERISK_FILE")"
         if ! wireguard_ip_is_active "$wg_server_ip"; then
             echo "WARNUNG: ${WG_IF} hat die Adresse ${wg_server_ip} nicht aktiv; Asterisk bleibt unverändert." >&2
         else
-            active_channels="$(active_channel_count)"
-            if (( active_channels > 0 )); then
-                echo "WARNUNG: ${active_channels} aktive Asterisk-Kanaele; WireGuard-Bindung von Asterisk wird sicher uebersprungen." >&2
-            else
-                replace_asterisk_transport \
-                    "$asterisk_file" "$wg_server_ip" "$wg_net" "$sip_port"
-                persist_kienzlefax_phone_transport \
-                    "$wg_server_ip" "$wg_net" "$sip_port" "$wg_port"
+            transport_backup="${asterisk_file}.backup-$(date +%Y%m%d-%H%M%S)"
+            replace_asterisk_transport \
+                "$asterisk_file" "$wg_server_ip" "$wg_net" "$sip_port" "$transport_backup"
+            persist_kienzlefax_phone_transport \
+                "$wg_server_ip" "$wg_net" "$sip_port" "$wg_port"
+            if ! cmp -s "$asterisk_file" "$transport_backup" || ! asterisk_transport_listening "$wg_server_ip" "$sip_port"; then
                 restart_asterisk_for_wireguard "$wg_server_ip" "$sip_port"
-                asterisk_transport_switched=1
-                echo
-                echo "Die Provider-Transporte in /etc/asterisk/pjsip.conf wurden nicht verändert."
             fi
+            asterisk_transport_switched=1
+            echo
+            echo "Die Provider-Transporte in /etc/asterisk/pjsip.conf wurden nicht verändert."
         fi
     fi
 

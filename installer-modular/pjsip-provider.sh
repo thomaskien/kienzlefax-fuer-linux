@@ -53,6 +53,81 @@ wait_for_asterisk_cli() {
   return 1
 }
 
+restart_provider_asterisk() {
+  echo "[WARN] Asterisk-Neustart: $1. Aktive Telefonate und Faxe werden getrennt."
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart asterisk
+  else
+    service asterisk restart
+  fi
+  wait_for_asterisk_cli 90 || { echo "ERROR: Asterisk CLI nach Neustart nicht bereit." >&2; return 1; }
+}
+
+# KFX_REGISTRATION_CHECK=1
+missing_registrations() {
+  local listing name
+  listing="$(asterisk -rx "pjsip show registrations")" || return 1
+  for name in "$@"; do
+    if ! awk -v prefix="$name/" 'index($1,prefix)==1 && $3=="Registered" {found=1} END {exit !found}' <<<"$listing"; then
+      printf '%s\n' "$name"
+    fi
+  done
+}
+
+request_missing_registrations() {
+  local name
+  while IFS= read -r name; do
+    asterisk -rx "pjsip send register $name" || echo "[WARN] SIP-Anmeldung für $name konnte nicht angestoßen werden." >&2
+  done <<<"$1"
+}
+
+wait_for_registrations() {
+  local seconds="$1" elapsed=0 missing
+  shift
+  while true; do
+    missing="$(missing_registrations "$@")" || missing="Asterisk-Status nicht abrufbar"
+    [[ -n "$missing" ]] || return 0
+    (( elapsed < seconds )) || break
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  printf '[WARN] SIP-Registrierung ausstehend: %s\n' "$missing" >&2
+  return 1
+}
+
+check_registrations() {
+  (( $# > 0 )) || return 0
+  local missing
+  if missing="$(missing_registrations "$@")"; then
+    [[ -n "$missing" ]] || return 0
+    request_missing_registrations "$missing"
+  else
+    echo "[WARN] SIP-Registrierungsstatus nicht abrufbar. Prüfe die Erreichbarkeit von Asterisk erneut." >&2
+  fi
+  if wait_for_registrations 30 "$@"; then return 0; fi
+  restart_provider_asterisk "SIP-Registrierung nach erneutem Anmelden weiter gestört"
+  timeout 90 asterisk -rx "core waitfullybooted"
+  missing="$(missing_registrations "$@")" || return 1
+  [[ -n "$missing" ]] || return 0
+  request_missing_registrations "$missing"
+  wait_for_registrations 45 "$@" || { echo "ERROR: SIP-Registrierung nach Neustart weiterhin gestört." >&2; return 1; }
+}
+
+if [[ "${1:-}" == "--check-registrations" ]]; then
+  shift
+  check_registrations "$@"
+  exit 0
+fi
+
+# Netzwerkangaben gehören jeweils zum unmittelbar vorausgehenden Transport.
+transport_networks() {
+  local networks="$1"
+  if [[ -n "$ONEUNDONE_TLS_TRANSPORT_BLOCK" ]]; then
+    printf '%s\n\n%s\n\n' "$networks" "$ONEUNDONE_TLS_TRANSPORT_BLOCK"
+  fi
+  printf '%s\n' "$networks"
+}
+
 if [[ "${KFX_QUEUE_ONLY:-n}" == "y" ]]; then
   SIP_BIND_PORT="${KFX_SIP_BIND_PORT:-5070}"
   PUBLIC_FQDN="${KFX_PUBLIC_FQDN:-}"
@@ -79,13 +154,17 @@ type=transport
 protocol=udp
 bind=0.0.0.0:${SIP_BIND_PORT}
 
-${ONEUNDONE_TLS_TRANSPORT_BLOCK}
+
 EOF
+    NETWORKS=""
     if [[ -n "$PUBLIC_FQDN" ]]; then
-      printf 'external_signaling_address=%s\nexternal_media_address=%s\n' "$PUBLIC_FQDN" "$PUBLIC_FQDN"
+      NETWORKS="$(printf 'external_signaling_address=%s\nexternal_media_address=%s' "$PUBLIC_FQDN" "$PUBLIC_FQDN")"
     fi
     if [[ -n "$LOCAL_NET" ]]; then
-      printf 'local_net=%s\n' "$LOCAL_NET"
+      NETWORKS+="${NETWORKS:+$'\n'}local_net=$LOCAL_NET"
+    fi
+    if [[ -n "$NETWORKS" || -n "$ONEUNDONE_TLS_TRANSPORT_BLOCK" ]]; then
+      transport_networks "$NETWORKS"
     fi
     cat <<'EOF'
 #tryinclude "/etc/asterisk/pjsip-kfx-telefonie.conf"
@@ -93,22 +172,12 @@ EOF
   } >"$TMP"
 
   if [[ ! -f "$PJSIP" ]] || ! cmp -s "$TMP" "$PJSIP"; then
-    ACTIVE_CHANNELS="$(asterisk -rx "core show channels concise" 2>/dev/null | awk 'NF {count++} END {print count+0}')"
-    [[ "$ACTIVE_CHANNELS" =~ ^[0-9]+$ ]] || ACTIVE_CHANNELS=0
-    (( ACTIVE_CHANNELS == 0 )) || {
-      echo "ERROR: Queue-only-PJSIP-Aenderung braucht einen Neustart, aber ${ACTIVE_CHANNELS} Kanaele sind aktiv." >&2
-      exit 1
-    }
     cp -a "$PJSIP" "${PJSIP}.old.kienzlefax.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
     mv -f "$TMP" "$PJSIP"
     trap - EXIT
     chmod 0640 "$PJSIP"
     chown root:asterisk "$PJSIP" 2>/dev/null || true
-    systemctl restart asterisk
-    wait_for_asterisk_cli 90 || {
-      echo "ERROR: Asterisk CLI nach Restart nicht bereit." >&2
-      exit 1
-    }
+    restart_provider_asterisk "Queue-only-Transport geändert"
   else
     asterisk -rx "pjsip reload" >/dev/null 2>&1 || true
   fi
@@ -136,22 +205,12 @@ if [[ "$KFX_PROVIDER" == "manual" ]]; then
   if [[ "$KFX_1UND1_TLS_REQUIRED" == "y" ]] \
     && [[ -f "$MANUAL_PJSIP" ]] \
     && ! grep -Fxq '[transport-1und1-tls]' "$MANUAL_PJSIP"; then
-    ACTIVE_CHANNELS="$(asterisk -rx "core show channels concise" 2>/dev/null | awk 'NF {count++} END {print count+0}')"
-    [[ "$ACTIVE_CHANNELS" =~ ^[0-9]+$ ]] || ACTIVE_CHANNELS=0
-    (( ACTIVE_CHANNELS == 0 )) || {
-      echo "ERROR: Neuer 1&1-TLS-Transport braucht einen Neustart, aber ${ACTIVE_CHANNELS} Kanaele sind aktiv." >&2
-      exit 1
-    }
     cp -a "$MANUAL_PJSIP" "${MANUAL_PJSIP}.old.kienzlefax.$(date +%Y%m%d-%H%M%S)"
     printf '\n%s\n' "$ONEUNDONE_TLS_TRANSPORT_BLOCK" >>"$MANUAL_PJSIP"
     MANUAL_RESTART_REQUIRED="y"
   fi
   if [[ "$MANUAL_RESTART_REQUIRED" == "y" ]]; then
-    systemctl restart asterisk || service asterisk restart
-    wait_for_asterisk_cli 90 || {
-      echo "ERROR: Asterisk CLI nach Restart nicht bereit." >&2
-      exit 1
-    }
+    restart_provider_asterisk "1&1-TLS-Transport hinzugefügt"
   fi
   if [[ "$KFX_1UND1_TLS_REQUIRED" == "y" ]] \
     && ! asterisk -rx "pjsip show transport transport-1und1-tls" >/dev/null 2>&1; then
@@ -246,37 +305,6 @@ ast_cfg_value() {
 }
 
 PJSIP_PASS_CFG="$(ast_cfg_value "$PJSIP_PASS")"
-
-registration_status() {
-  local out
-  out="$(asterisk -rx "pjsip show registrations" 2>/dev/null || true)"
-  awk -v reg="${REG_NAME}/" 'index($1, reg) == 1 {print $3; found=1} END {if (!found) print ""}' <<<"$out"
-}
-
-wait_for_registration() {
-  local timeout="${1:-30}"
-  local waited=0
-  local status=""
-  command -v asterisk >/dev/null 2>&1 || return 0
-  while (( waited < timeout )); do
-    status="$(registration_status)"
-    if [[ "$status" == "Registered" ]]; then
-      echo "[INFO] PJSIP registration status: Registered"
-      return 0
-    fi
-    sleep 2
-    waited=$((waited + 2))
-  done
-  status="$(registration_status)"
-  echo "[WARN] PJSIP registration not registered after ${timeout}s (status=${status:-unknown})"
-  return 1
-}
-
-active_channel_count() {
-  local out
-  out="$(asterisk -rx "core show channels concise" 2>/dev/null || true)"
-  awk 'NF {count++} END {print count+0}' <<<"$out"
-}
 
 pjsip_section_setting_equals() {
   local file="$1" section="$2" key="$3" expected="$4"
@@ -395,12 +423,10 @@ type=transport
 protocol=udp
 bind=0.0.0.0:${SIP_BIND_PORT}
 
-${ONEUNDONE_TLS_TRANSPORT_BLOCK}
-
-${EXTERNAL_ADDR_LINES}
+$(transport_networks "${EXTERNAL_ADDR_LINES}
 
 local_net = 10.0.0.0/8
-local_net = 192.168.0.0/16
+local_net = 192.168.0.0/16")
 
 [${REG_NAME}]
 type=registration
@@ -476,15 +502,7 @@ echo "[INFO] PJSIP_EXPIRATION=${PJSIP_EXPIRATION}"
 
 if command -v asterisk >/dev/null 2>&1; then
   if [[ "$PJSIP_RESTART_REQUIRED" == "y" ]]; then
-    ACTIVE_CHANNELS="$(active_channel_count)"
-    [[ "$ACTIVE_CHANNELS" =~ ^[0-9]+$ ]] || ACTIVE_CHANNELS=0
-    if (( ACTIVE_CHANNELS > 0 )); then
-      echo "ERROR: PJSIP-System-/Transportaenderung braucht einen Neustart, aber ${ACTIVE_CHANNELS} Kanaele sind aktiv." >&2
-      exit 1
-    fi
-    echo "[INFO] Starte Asterisk fuer PJSIP-System-/Transportaenderung kontrolliert neu..."
-    systemctl restart asterisk || service asterisk restart
-    wait_for_asterisk_cli 90 || { echo "ERROR: Asterisk CLI nach Restart nicht bereit." >&2; exit 1; }
+    restart_provider_asterisk "PJSIP-System- oder Transporteinstellung geändert"
   else
     echo "[INFO] Reloading PJSIP..."
     asterisk -rx "pjsip reload" || true
@@ -494,19 +512,7 @@ if command -v asterisk >/dev/null 2>&1; then
     echo "ERROR: 1&1-TLS-Transport wurde von Asterisk nicht geladen." >&2
     exit 1
   fi
-  asterisk -rx "pjsip send register ${REG_NAME}" || true
-
-  if ! wait_for_registration 30; then
-    status="$(registration_status)"
-    if [[ "$status" == "Rejected" || "$status" == "Unregistered" || -z "$status" ]]; then
-      echo "[WARN] Registration steckt in status=${status:-unknown}; starte Asterisk einmal neu und versuche erneut."
-      systemctl restart asterisk || service asterisk restart || true
-      if wait_for_asterisk_cli 90; then
-        asterisk -rx "pjsip send register ${REG_NAME}" || true
-        wait_for_registration 45 || true
-      else
-        echo "[WARN] Asterisk CLI nach Restart nicht bereit; Registrierung kann nicht erneut geprüft werden."
-      fi
-    fi
+  if [[ "${KFX_INSTALLER_FINAL_REG_CHECK:-n}" != y ]]; then
+    check_registrations "$REG_NAME"
   fi
 fi

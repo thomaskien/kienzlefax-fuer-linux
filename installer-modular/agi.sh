@@ -31,6 +31,8 @@ Stand:  2026-07-07
 Autor:  Dr. Thomas Kienzle
 
 Changelog (komplett):
+- Installer 3.5.1: Abbruch- und Abschlussereignisse verarbeiten auch
+  bestehende Aufträge mit einem als leere Liste gespeicherten Ergebnisobjekt.
 - 1.3.3:
   - Retry-Policy:
     - BUSY:       15 Versuche, 90s Abstand
@@ -170,7 +172,13 @@ def find_job_json(jobid: str) -> Optional[Path]:
 
 def read_json(p: Path) -> Dict[str, Any]:
     with p.open("r", encoding="utf-8") as f:
-        return json.load(f)
+        job = json.load(f)
+    if not isinstance(job, dict):
+        raise ValueError("job.json must contain an object")
+    # Older PHP cancel requests serialized an empty result object as [].
+    if job.get("result") == []:
+        job["result"] = {}
+    return job
 
 def acquire_job_lock(job_json: Path) -> int:
     lock_path = job_json.parent / ".job.lock"

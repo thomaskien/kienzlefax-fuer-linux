@@ -2,9 +2,23 @@
 # ==============================================================================
 # kienzlefax-install-modular.sh
 #
-# Version: 3.5.0
-# Stand:   2026-11-25
+# Version: 3.5.2
+# Stand:   2026-12-01
 # Autor:   Dr. Thomas Kienzle
+#
+# NEU in 3.5.2:
+# - Die Firewall bestimmt den IPP-Zugriff auf die Faxdrucker, auch über WireGuard.
+# - Die Weboberfläche zeigt dieselbe Releaseversion wie der Installer.
+# - Erforderliche Asterisk-Neustarts beim Installieren und bei der Wiederherstellung
+#   der SIP-Registrierung trennen aktive Telefonate und Faxverbindungen.
+# - Der DNS-Manager aktualisiert externe PJSIP-Hostnamen alle 300 Sekunden,
+#   auch bei Bestandsanlagen und im reinen Telefoniebetrieb.
+# - UDP und 1&1-TLS erhalten jeweils die externen SIP- und Medienadressen.
+#
+# NEU in 3.5.1:
+# - Beim Faxabbruch erhält die Weboberfläche die JSON-Objekttypen. Worker und AGI
+#   verarbeiten auch bestehende Abbruchwünsche mit leerer Ergebnisliste.
+# - Beim Update stoppt der Installer den Worker auch während eines automatischen Neustarts.
 #
 # NEU in 3.5.0:
 # - voip2gsm (6, voip2gsm oder v2g) und Fonial/Plusnet (7) sind je Fax- und
@@ -362,6 +376,7 @@ run_module(){
 
 run_project_script(){
   local script="$1"
+  shift
   [[ -f "$script" && -r "$script" && -s "$script" ]] || die "Installationsmodul fehlt oder ist nicht lesbar: $script"
   [[ -n "$package_root" || -x "$script" ]] || die "Cache-Modul nicht ausführbar: $script"
 
@@ -391,7 +406,7 @@ run_project_script(){
       source "$ENVFILE"
     fi
 
-    bash -euo pipefail "$script"
+    bash -euo pipefail "$script" "$@"
   )
 }
 
@@ -407,6 +422,101 @@ wait_for_asterisk_cli(){
     waited=$((waited + 1))
   done
   return 1
+}
+
+prepare_public_dns(){
+  python3 - /etc/asterisk/dnsmgr.conf <<'PY'
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+path = Path(sys.argv[1]).resolve()
+old = path.read_bytes() if path.exists() else b""
+lines = old.splitlines(keepends=True)
+settings = {b"enable": b"yes", b"refreshinterval": b"300"}
+missing = dict(settings)
+in_general = False
+insert_at = None
+for index, line in enumerate(lines):
+    header = re.match(rb"^\s*\[([^\]]+)\]", line)
+    if header:
+        in_general = header[1].strip().lower() == b"general"
+    if in_general:
+        insert_at = index + 1
+        field = re.match(rb"^([ \t]*(enable|refreshinterval)[ \t]*=>?[ \t]*)([^;\s]*)", line, re.I)
+        if field:
+            key = field[2].lower()
+            lines[index] = line[:field.start(3)] + settings[key] + line[field.end(3):]
+            missing.pop(key, None)
+if missing:
+    if insert_at is None:
+        if lines and not lines[-1].endswith(b"\n"):
+            lines[-1] += b"\n"
+        lines.append(b"[general]\n")
+        insert_at = len(lines)
+    elif not lines[insert_at - 1].endswith(b"\n"):
+        lines[insert_at - 1] += b"\n"
+    lines[insert_at:insert_at] = [key + b"=" + value + b"\n" for key, value in missing.items()]
+new = b"".join(lines)
+if new != old:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        staged = Path(handle.name)
+        handle.write(new)
+    try:
+        if path.exists():
+            shutil.copy2(path, str(path) + ".old.kienzlefax." + str(time.time_ns()))
+            st = path.stat()
+            os.chown(staged, st.st_uid, st.st_gid)
+            shutil.copymode(path, staged)
+        else:
+            staged.chmod(0o644)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+PY
+  # Vorhandene Transporte, die bei deaktiviertem DNS-Manager geladen wurden,
+  # behalten beim Reload ihre unüberwachten Adressen. Falls das Provider-Modul
+  # ohnehin neu startet, übernimmt dieser Start auch die neue DNS-Konfiguration.
+  local status
+  status="$(asterisk -rx "dnsmgr status")" || die "Status des Asterisk-DNS-Managers nicht abrufbar."
+  if grep -Fxq 'DNS Manager: disabled' <<<"$status" &&
+     grep -Eq '^[[:space:]]*external_(signaling|media)_address[[:space:]]*=' /etc/asterisk/pjsip.conf 2>/dev/null; then
+    return 0
+  fi
+  asterisk -rx "dnsmgr reload"
+}
+
+public_dns_entries(){
+  local status
+  status="$(asterisk -rx "dnsmgr status")" || return 1
+  if grep -Fxq 'DNS Manager: disabled' <<<"$status"; then
+    echo 0
+    return 0
+  fi
+  grep -Fxq 'DNS Manager: enabled' <<<"$status" &&
+    grep -Fxq 'Refresh Interval: 300 seconds' <<<"$status" || return 1
+  awk '/^Number of entries: [0-9]+$/ {print $NF; found=1} END {exit !found}' <<<"$status"
+}
+
+verify_public_dns(){
+  local entries expected=2
+  if grep -Fxq '[transport-1und1-tls]' /etc/asterisk/pjsip.conf; then expected=4; fi
+  entries="$(public_dns_entries)" || die "Asterisk-DNS-Manager ist nicht mit 300 Sekunden Aktualisierungsintervall aktiv."
+  if (( entries < expected )); then
+    # Ein identischer, bereits geladener PJSIP-Transport behält beim Reload
+    # seinen alten Zustand ohne DNS-Einträge für Signalisierung und Medien.
+    log "[WARN] Neustart für die DNS-Überwachung der PJSIP-Transporte. Aktive Verbindungen werden getrennt."
+    systemctl restart asterisk
+    require_asterisk_cli 90
+    timeout 90 asterisk -rx "core waitfullybooted" || die "Asterisk-Start für DynDNS nicht abgeschlossen."
+    entries="$(public_dns_entries)" || die "DNS-Manager nach Neustart nicht bereit."
+    (( entries >= expected )) || die "Asterisk überwacht die externen PJSIP-Adressen nicht. DNS-Auflösung und Transport prüfen."
+  fi
+  log "[OK] Asterisk-DNS-Manager aktiv: ${entries} Einträge, Aktualisierung alle 300 Sekunden."
 }
 
 require_asterisk_cli(){
@@ -439,13 +549,6 @@ require_asterisk_pjsip_runtime(){
   fi
 
   log "[OK ] Asterisk-PJSIP-Laufzeit und PJPROJECT-Bibliothek geprueft."
-}
-
-active_channel_count(){
-  local output
-  command -v asterisk >/dev/null 2>&1 || { printf '0\n'; return 0; }
-  output="$(asterisk -rx "core show channels concise" 2>/dev/null || true)"
-  awk 'NF {count++} END {print count+0}' <<<"$output"
 }
 
 install_asterisk_network_wait_helper(){
@@ -2169,16 +2272,14 @@ else
   done
 fi
 
-systemctl enable --now cups || true
-systemctl restart cups || true
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  lpstat -r >/dev/null 2>&1 && break
+systemctl enable --now cups
+systemctl restart cups
+for attempt in {1..10}; do
+  cupsctl --share-printers && break
+  (( attempt < 10 )) || die "CUPS-Druckerfreigabe konnte nicht aktiviert werden."
   sleep 1
 done
 
-if ! cupsctl --share-printers; then
-  log "[WARN] CUPS-Druckerfreigabe konnte nicht global aktiviert werden."
-fi
 if ! cupsctl Browsing=Yes BrowseLocalProtocols=dnssd BrowseDNSSDSubTypes=_cups,_print DefaultShared=Yes IdleExitTimeout=0; then
   log "[WARN] CUPS-Bonjour-Optionen konnten nicht vollstaendig gesetzt werden."
 fi
@@ -2200,8 +2301,56 @@ for i in $(seq 1 "$FAX_PRINTER_COUNT"); do
   cupsaccept "$PRN"
 done
 
-cupsctl --share-printers || true
-systemctl restart cups || true
+# Nur die Adressregeln für den Druckzugriff ändern. Die separaten Regeln für
+# Administration, einzelne IPP-Operationen und Authentifizierung beibehalten.
+python3 - /etc/cups/cupsd.conf <<'PY'
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+path = Path(sys.argv[1]).resolve(strict=True)
+original = path.read_bytes()
+lines = []
+in_root = False
+in_limit = False
+found_root = False
+for line in original.splitlines(keepends=True):
+    directive = line.split(b"#", 1)[0].strip().lower()
+    if re.fullmatch(rb"<location\s+/\s*>", directive):
+        in_root = found_root = True
+        lines.extend([line, b"  Order allow,deny\n", b"  Allow all\n"])
+        continue
+    elif in_root:
+        if directive == b"</location>":
+            in_root = False
+        elif re.match(rb"<limit(?:except)?\s", directive):
+            in_limit = True
+        elif directive in (b"</limit>", b"</limitexcept>"):
+            in_limit = False
+        elif not in_limit and re.match(rb"(order|allow|deny)\s", directive):
+            continue
+    lines.append(line)
+if not found_root:
+    lines.append(b"\n<Location />\n  Order allow,deny\n  Allow all\n</Location>\n")
+updated = b"".join(lines)
+if updated != original:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        staged = Path(handle.name)
+    try:
+        staged.write_bytes(updated)
+        stat = path.stat()
+        os.chown(staged, stat.st_uid, stat.st_gid)
+        shutil.copymode(path, staged)
+        subprocess.run(["cupsd", "-t", "-c", str(staged)], check=True)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+PY
+systemctl restart cups || die "CUPS konnte mit der Druckerfreigabe nicht starten."
 if systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' | grep -qx "avahi-daemon.service"; then
   systemctl restart avahi-daemon || true
 fi
@@ -2387,13 +2536,6 @@ UNIT
   systemctl daemon-reload
 }
 
-active_channel_count(){
-  local output
-  command -v asterisk >/dev/null 2>&1 || { printf '0\n'; return 0; }
-  output="$(asterisk -rx "core show channels concise" 2>/dev/null || true)"
-  awk 'NF {count++} END {print count+0}' <<<"$output"
-}
-
 asterisk_build_jobs(){
   local n jobs
   n="$(nproc 2>/dev/null || echo 2)"
@@ -2507,11 +2649,7 @@ fi
 install_asterisk_systemd_unit
 ldconfig
 
-ACTIVE_CHANNELS="$(active_channel_count)"
-[[ "$ACTIVE_CHANNELS" =~ ^[0-9]+$ ]] || ACTIVE_CHANNELS=0
-(( ACTIVE_CHANNELS == 0 )) \
-  || die "Asterisk muss nach dem Source-Build neu gestartet werden, aber ${ACTIVE_CHANNELS} Kanaele sind aktiv. Spaeter erneut ausfuehren."
-
+log "[WARN] Neustart nach dem Asterisk-Build. Aktive Verbindungen werden getrennt."
 systemctl reset-failed asterisk || true
 systemctl enable asterisk
 systemctl restart asterisk
@@ -3207,6 +3345,7 @@ sep "Bootstrap lokale Module"
 bootstrap_local_modules
 
 sep "Optionen sammeln"
+log "[INFO] Erforderliche Asterisk-Neustarts in diesem Installerlauf trennen aktive Telefonate und Faxverbindungen."
 run_module "${MOD_DIR}/00-base.sh" "$package_root" "$package_wireguard" "$plan_queue_only" "$plan_phone_queue"
 
 # Load ENV early so the remaining installation can run without further prompts.
@@ -3264,10 +3403,7 @@ else
   systemctl reset-failed asterisk || true
   systemctl enable asterisk
   if [[ "${ASTERISK_UNIT_CHANGED:-n}" == "y" ]]; then
-    ACTIVE_CHANNELS="$(active_channel_count)"
-    [[ "$ACTIVE_CHANNELS" =~ ^[0-9]+$ ]] || ACTIVE_CHANNELS=0
-    (( ACTIVE_CHANNELS == 0 )) \
-      || die "Die Asterisk-systemd-Unit wurde korrigiert und braucht einen Neustart, aber ${ACTIVE_CHANNELS} Kanaele sind aktiv. Spaeter erneut ausfuehren."
+    log "[WARN] Neustart für die geänderte Asterisk-Unit. Aktive Verbindungen werden getrennt."
     systemctl restart asterisk
   else
     systemctl start asterisk
@@ -3335,10 +3471,15 @@ restart_worker_after_failed_update(){
   fi
 }
 trap restart_worker_after_failed_update EXIT
-if [[ "${KFX_QUEUE_ONLY:-n}" != "y" ]] && systemctl is-active --quiet kienzlefax-worker 2>/dev/null; then
-  KFX_RESTART_WORKER_ON_EXIT="y"
-  log "[INFO] Stoppe kienzlefax-worker kurz fuer die atomare AGI-/Dialplan-/Worker-Aktualisierung."
-  systemctl stop kienzlefax-worker
+if [[ "${KFX_QUEUE_ONLY:-n}" != "y" ]]; then
+  # Während RestartSec meldet systemd nach einem Worker-Absturz "activating".
+  case "$(systemctl is-active kienzlefax-worker 2>/dev/null || true)" in
+    active|activating|reloading)
+      KFX_RESTART_WORKER_ON_EXIT="y"
+      log "[INFO] Stoppe kienzlefax-worker kurz fuer die atomare AGI-/Dialplan-/Worker-Aktualisierung."
+      systemctl stop kienzlefax-worker
+      ;;
+  esac
 fi
 
 if [[ "${KFX_QUEUE_ONLY:-n}" == "y" ]]; then
@@ -3346,8 +3487,17 @@ if [[ "${KFX_QUEUE_ONLY:-n}" == "y" ]]; then
 fi
 
 sep "Provider-PJSIP (befüllt pjsip.conf)"
-run_project_script "${project_module_dir}/pjsip-provider.sh"
+manage_public_dns=n
+public_address="$PUBLIC_FQDN"
+if [[ "${KFX_QUEUE_ONLY:-n}" == y ]]; then public_address="${KFX_PUBLIC_FQDN:-}"; fi
+if [[ "${KFX_QUEUE_ONLY:-n}" == y || "${KFX_PROVIDER:-1und1}" != manual ]] &&
+   [[ -n "$public_address" && "$public_address" != *:* && ! "$public_address" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+  manage_public_dns=y
+  prepare_public_dns
+fi
+KFX_INSTALLER_FINAL_REG_CHECK=y run_project_script "${project_module_dir}/pjsip-provider.sh"
 asterisk_rx "pjsip reload"
+if [[ "$manage_public_dns" == y ]]; then verify_public_dns; fi
 
 sep "Dialplan (befüllt extensions.conf)"
 run_project_script "${project_module_dir}/extensions.sh"
@@ -3463,4 +3613,26 @@ fi
 
 if [[ "$plan_phone_queue" == y ]]; then
   verify_kombi_telephony
+fi
+
+# Alle vom Installer eingerichteten Leitungen gemeinsam prüfen, auch nach einem
+# gewählten WireGuard-Neustart. Manuell verwaltete Registrierungen auslassen.
+registrations=()
+if [[ "${KFX_QUEUE_ONLY:-n}" != y && "${KFX_PROVIDER:-1und1}" != manual ]]; then
+  registrations+=("${KFX_PJSIP_REGISTRATION:-kfx-provider}")
+fi
+if [[ "${KFX_PHONE_QUEUE_ENABLED:-n}" == y ]]; then
+  if [[ "${KFX_PHONE_IN_PROVIDER:-1und1}" != manual ]]; then registrations+=(kfx-phone-in-registration); fi
+  if [[ "${KFX_PHONE_SEPARATE_OUTBOUND:-n}" == y && "${KFX_PHONE_OUT_PROVIDER:-1und1}" != manual ]]; then
+    registrations+=(kfx-phone-out-registration)
+  fi
+  if [[ "${KFX_SIPGATE_OVERFLOW_ENABLED:-n}" == y ]]; then registrations+=(kfx-sipgate-overflow-registration); fi
+fi
+if (( ${#registrations[@]} )); then
+  if grep -Fxq '# KFX_REGISTRATION_CHECK=1' "${project_module_dir}/pjsip-provider.sh"; then
+    run_project_script "${project_module_dir}/pjsip-provider.sh" --check-registrations "${registrations[@]}"
+    log "[OK] SIP-Registrierung aller eingerichteten Providerleitungen bestätigt."
+  else
+    log "[WARN] Das beibehaltene Provider-Modul unterstützt die abschließende Registrierungsprüfung erst ab 3.5.2."
+  fi
 fi

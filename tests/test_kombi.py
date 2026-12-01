@@ -126,6 +126,71 @@ class KombiTests(unittest.TestCase):
         self.assertIn(str(self.work / "linked"), self.shell(self.work / PACK, "--output", self.archive, success=False))
         self.assertFalse(self.archive.exists())
 
+    def test_pack_rejects_mismatched_web_footer(self):
+        web = self.work / "kienzlefax.php"
+        web.write_text(re.sub(r"^\$APP_VERSION = .*?;$", "$APP_VERSION = '1.4.6';",
+                              web.read_text(), count=1, flags=re.M))
+        message = self.shell(self.work / PACK, "--output", self.archive, success=False)
+        self.assertIn("dieselbe Releaseversion", message)
+        self.assertFalse(self.archive.exists())
+
+    def test_cups_firewall_access_preserves_admin_and_method_rules(self):
+        source = (self.work / MAIN).read_text()
+        program = source.split("python3 - /etc/cups/cupsd.conf <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        config = self.tmp / "cupsd.conf"
+        nested = "  <Limit POST>\n    Require valid-user\n    Allow @LOCAL\n  </Limit>\n"
+        admin = "<Location /admin>\n  Require user @SYSTEM\n  Order allow,deny\n</Location>\n"
+        old = "<Location />\n  Order allow,deny\n  Allow @LOCAL\n" + nested + "</Location>\n" + admin
+        expected = "<Location />\n  Order allow,deny\n  Allow all\n" + nested + "</Location>\n" + admin
+        config.write_text(old)
+        config.chmod(0o640)
+        self.stub("cupsd", 'exit 1')
+        def apply_acl():
+            return subprocess.run([sys.executable, "-", str(config)], input=program, env=self.env,
+                                  text=True, capture_output=True)
+        self.assertNotEqual(apply_acl().returncode, 0)
+        self.assertEqual(config.read_text(), old)
+        self.stub("cupsd", '[ "$1" = -t ] && [ "$2" = -c ] && [ -f "$3" ]')
+        self.assertEqual(apply_acl().returncode, 0)
+        self.assertEqual(config.read_text(), expected)
+        self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+        inode = config.stat().st_ino
+        self.assertEqual(apply_acl().returncode, 0)
+        self.assertEqual(config.stat().st_ino, inode)
+
+    def test_installer_registration_recovery(self):
+        self.pack()
+        self.prepare_host()
+        self.stub("sleep", "exit 0")
+        self.stub("systemctl", '''echo "$*" >>"$TEST_TRACE"
+            [ "$*" = "restart asterisk" ] && touch "$TEST_HOST/restarted"''')
+        self.stub("asterisk", '''case "$2" in
+            "pjsip show registrations")
+                if [ "$PHASE" = cli-down ] && [ ! -f "$TEST_HOST/restarted" ]; then exit 1; fi
+                echo "healthy/sip:test x Registered"
+                if [ "$PHASE" = healthy ] || [ "$PHASE" = cli-down ] ||
+                   { [ "$PHASE" = retry ] && [ -f "$TEST_HOST/retry" ]; } ||
+                   { [ "$PHASE" = restart ] && [ -f "$TEST_HOST/restarted" ]; }; then
+                    echo "phone/sip:test x Registered"
+                else echo "phone/sip:test x Rejected"; fi ;;
+            "pjsip send register "*) echo "$2" >>"$TEST_TRACE"; touch "$TEST_HOST/retry" ;;
+            "core show channels count") echo "3 active channels" ;;
+        esac''')
+        for phase in ("healthy", "retry", "restart", "outage", "cli-down"):
+            with self.subTest(phase=phase):
+                self.env["PHASE"] = phase
+                self.trace.write_text("")
+                for marker in ("retry", "restarted"):
+                    (self.host / marker).unlink(missing_ok=True)
+                out = self.shell(self.package / MOD / "pjsip-provider.sh", "--check-registrations",
+                                 "healthy", "phone", success=phase != "outage")
+                trace = self.trace.read_text().splitlines()
+                self.assertNotIn("pjsip send register healthy", trace)
+                self.assertEqual("pjsip send register phone" in trace, phase in ("retry", "restart", "outage"))
+                self.assertEqual(trace.count("restart asterisk"), int(phase in ("restart", "outage", "cli-down")))
+                if phase == "outage":
+                    self.assertIn("weiterhin gestört", out)
+
     def test_local_menu_refuses_incomplete_package(self):
         self.pack()
         for rel in (MOD / "extensions.sh", MANIFEST):
@@ -172,7 +237,16 @@ esac
         self.stub("ss", 'echo "192.0.2.10:5060 asterisk"')
         self.stub("asterisk", '''case "$2" in
           "module show like "*) module=${2##* }; echo "${module%.so}.so Running" ;;
-          "pjsip show registrations") echo "kfx-provider/sip:test test Registered" ;;
+          "pjsip show registrations")
+              for reg in kfx-provider kfx-phone-in-registration kfx-phone-out-registration kfx-sipgate-overflow-registration; do
+                  echo "$reg/sip:test test Registered"
+              done ;;
+          "dnsmgr status")
+              if [ -f "$TEST_HOST/dns-disabled" ]; then echo "DNS Manager: disabled"
+              else echo "DNS Manager: enabled"; fi
+              echo "Refresh Interval: 300 seconds"
+              echo "Number of entries: $(cat "$TEST_HOST/dns-entries")" ;;
+          "core show channels count") echo "${TEST_CHANNELS:-0} active channels" ;;
           "core show settings") echo "Data directory: $TEST_HOST/var/lib/asterisk" ;;
           "queue show praxis")
               if [ -f "$TEST_HOST/queue-unavailable" ]; then echo "No such queue"
@@ -247,8 +321,17 @@ esac
 
     def test_local_menu_full_install(self):
         self.prepare_local_menu()
+        self.stub("systemctl", '''case "$*" in
+          "is-active kienzlefax-worker") echo activating; exit 3 ;;
+          "stop kienzlefax-worker") echo "worker gestoppt" >>"$TEST_TRACE" ;;
+        esac
+        exit 0''')
+        write(self.host / "dns-entries", "4\n")
+        write(self.host / "etc/ssl/certs/ca-certificates.crt", "Test-CA\n")
+        fax = FAX_ANSWERS.copy()
+        fax[1:3] = ["5", "pbx.example.test"]
         output = self.shell(self.package / "kienzlefax-installer.sh", answers=[
-            "y", "02", "1", *FAX_ANSWERS,  # vollständiges Kienzlefax
+            "y", "02", "1", *fax,  # vollständiges Kienzlefax
             "n", "", "", "", "",                  # ohne Telefoniequeue
             "n", "y", "n", "",                    # menuselect, Build, Bericht, Git-Ref
         ])
@@ -259,19 +342,29 @@ esac
         self.assertIn("KFX_QUEUE_ONLY=n", settings.splitlines())
         self.assertIn("KFX_PHONE_QUEUE_ENABLED=n", settings)
         trace = self.trace.read_text().splitlines()
+        self.assertLess(trace.index("worker gestoppt"), trace.index(str(self.package / MOD / "agi.sh")))
         self.assertIn("make install", trace)
         for name in ("pjsip-provider.sh", "extensions.sh", "telefonie-queue.sh", "worker.sh",
                      "agi.sh", "pdf_with_header.sh", "scan_ocr.sh"):
             self.assertIn(str(self.package / MOD / name), trace)
         self.assertNotIn(str(self.package / MOD / "wireguard-installer.sh"), trace)
         self.assertIn("[fax-out]", (self.host / "etc/asterisk/extensions.conf").read_text())
+        self.assertEqual((self.host / "etc/asterisk/dnsmgr.conf").read_text().splitlines(),
+                         ["[general]", "enable=yes", "refreshinterval=300"])
+        pjsip = (self.host / "etc/asterisk/pjsip.conf").read_text()
+        for name in ("transport-udp", "transport-1und1-tls"):
+            section = pjsip.split("[" + name + "]", 1)[1].split("[", 1)[0]
+            for option in ("external_signaling_address", "external_media_address"):
+                self.assertRegex(section, rf"(?m)^{option}\s*=\s*pbx\.example\.test$")
+            self.assertIn("local_net = 10.0.0.0/8", section)
         for name in ("kienzlefax.php", "faxton.mp3"):
             self.assertEqual((self.web / name).read_bytes(), (self.work / name).read_bytes())
 
     def test_local_menu_queue_only(self):
         self.prepare_local_menu()
+        write(self.host / "dns-entries", "2\n")
         self.shell(self.package / "kienzlefax-installer.sh", answers=[
-            "2", "queue-test", "", "", "", "",    # Queue-only, FQDN, SIP und RTP
+            "2", "queue-test", "pbx.example.test", "", "", "",    # Queue-only, FQDN, SIP und RTP
             *PHONE_ANSWERS[:2], *PHONE_ANSWERS[3:],  # ohne Fax-Kanalgrenze
             "y", "y", "y", "",                    # WireGuard, manuelles menuselect, Build, Git-Ref
         ])
@@ -293,6 +386,7 @@ esac
         self.assertNotIn("50-cups-samba.sh", trace)
         self.assertNotIn("90-worker-unit.sh", trace)
         etc = self.host / "etc/asterisk"
+        self.assertIn("enable=yes", (etc / "dnsmgr.conf").read_text().splitlines())
         self.assertIn("[praxis]", (etc / "queues-kfx.conf").read_text())
         self.assertNotIn("[fax-out]", (etc / "extensions.conf").read_text())
         self.assertEqual((self.web / "kienzlefax.php").read_text(), "ALT\n")
@@ -345,7 +439,10 @@ esac
             answers += ["queue-test", "", "", "", "", *PHONE_ANSWERS[:2], *PHONE_ANSWERS[3:],
                         "n", "y", ""]
         else:
-            answers += [*FAX_ANSWERS, *(PHONE_ANSWERS if phone else [""] * 4),
+            fax = FAX_ANSWERS.copy()
+            if role == "fax":
+                fax[2] = "192.0.2.44"
+            answers += [*fax, *(PHONE_ANSWERS if phone else [""] * 4),
                         "n", "y", "n", ""]
         output = self.run_role(role, answers)
         settings = self.envfile.read_text().splitlines()
@@ -369,9 +466,40 @@ esac
 
     def test_role_fax(self):
         self.check_role("fax")
+        self.assertFalse((self.host / "etc/asterisk/dnsmgr.conf").exists())
 
     def test_role_fon(self):
         self.check_role("fon")
+        self.assertFalse((self.host / "etc/asterisk/dnsmgr.conf").exists())
+
+    def test_dyndns_update_with_unchanged_transport(self):
+        self.prepare_local_menu()
+        counts = self.host / "dns-entries"
+        write(counts, "2\n")
+        self.run_role("fon", ["n", "queue-test", "pbx.example.test", "", "", "",
+                              *PHONE_ANSWERS[:2], *PHONE_ANSWERS[3:], "n", "y", ""])
+        # Bestandsanlage: FQDN ist schon eingetragen, der alte Transport hat
+        # beim ersten DNS-Reload jedoch noch keine verwalteten Einträge.
+        conf = self.host / "etc/asterisk/dnsmgr.conf"
+        original = "; behalten\n[general] ; Einstellungen\nenable = no ; lokal\nrefreshinterval = 0\n[other]\nenable=no\n"
+        conf.write_text(original)
+        disabled = self.host / "dns-disabled"
+        disabled.touch()
+        self.stub("systemctl", '''if [ "$*" = "restart asterisk" ]; then
+            echo restart >> "$TEST_HOST/dns-restarts"
+            rm -f "$TEST_HOST/dns-disabled"
+            echo 2 > "$TEST_HOST/dns-entries"
+        fi''')
+        repeat = ["n", "n", "n", "n"]
+        self.env["TEST_CHANNELS"] = "1"
+        # Der nötige Neustart initialisiert den Transport auch während eines
+        # Gesprächs. Beim nächsten Update ist der DNS-Manager bereits bereit.
+        self.run_role("fon", repeat)
+        self.run_role("fon", repeat)
+        self.assertEqual((self.host / "dns-restarts").read_text().splitlines(), ["restart"])
+        self.assertEqual(conf.read_text(), original.replace("no ; lokal", "yes ; lokal")
+                         .replace("refreshinterval = 0", "refreshinterval = 300"))
+        self.assertEqual([p.read_text() for p in conf.parent.glob("dnsmgr.conf.old.kienzlefax.*")], [original])
 
     def test_role_fax_and_fon(self):
         self.check_role("fax-fon")

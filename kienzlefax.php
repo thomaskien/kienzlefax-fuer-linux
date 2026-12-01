@@ -3,11 +3,14 @@
  * kienzlefax.php
  * Producer Web-UI (sendet NICHT selbst).
  *
- * Version: 1.4.6
+ * Version: 3.5.2
  * Author: Dr. Thomas Kienzle
- * Stand: 2026-06-23
+ * Stand: 2026-12-01
  *
  * Changelog (komplett):
+ * - 3.5.2 (2026-12-01): Der Footer zeigt die gemeinsame KienzleFax-Releaseversion.
+ * - Installer 3.5.1: Der Jobabbruch erhält JSON-Objekte, Listen und bereits
+ *   gespeicherte Abbruchdaten und verwendet dieselbe Jobsperre wie das Status-AGI.
  * - 1.4.6 (2026-06-23):
  *   - UI: Eingangszaehler in der Sidebar kompakter dargestellt, damit der Eingaenge-Tab nicht zu breit wird.
  *
@@ -241,7 +244,7 @@ $MAX_ARCHIVE_LIST = 25;
 $MAX_INBOX_LIST   = 200;
 
 $APP_TITLE   = 'kienzlefax';
-$APP_VERSION = '1.4.6';
+$APP_VERSION = '3.5.2';
 $APP_AUTHOR  = 'Dr. Thomas Kienzle';
 
 // Audio-Datei (liegt neben dieser PHP)
@@ -359,7 +362,7 @@ function make_job_id(): string {
   return 'JOB-' . date('Ymd-His') . '-' . random_suffix(6);
 }
 
-function json_write_atomic(string $path, array $data): void {
+function json_write_atomic(string $path, array|stdClass $data): void {
   $tmp = $path . '.tmp.' . random_suffix(6);
   $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
   if ($json === false) throw new RuntimeException('JSON encode failed');
@@ -367,6 +370,29 @@ function json_write_atomic(string $path, array $data): void {
   if (!rename($tmp, $path)) {
     @unlink($tmp);
     throw new RuntimeException("Atomic rename failed: $path");
+  }
+}
+
+function request_job_cancel(string $jobJsonPath): void {
+  $lockPath = dirname($jobJsonPath) . '/.job.lock';
+  // Von Worker/AGI angelegte Sperrdateien können für www-data nur lesbar sein.
+  $lock = @fopen($lockPath, 'c') ?: @fopen($lockPath, 'r');
+  if ($lock === false) throw new RuntimeException("Jobsperre nicht verfügbar.");
+  try {
+    if (!flock($lock, LOCK_EX)) throw new RuntimeException("Job konnte nicht gesperrt werden.");
+    $raw = @file_get_contents($jobJsonPath);
+    $job = $raw === false ? null : json_decode($raw);
+    if (!$job instanceof stdClass) throw new RuntimeException("job.json ist nicht lesbar.");
+    if (!empty($job->cancel->requested)) return;
+    if (in_array(strtoupper((string)($job->status ?? '')), ['OK', 'FAILED', 'CANCELLED'], true)) {
+      throw new RuntimeException("Job ist bereits beendet.");
+    }
+    if (!(($job->cancel ?? null) instanceof stdClass)) $job->cancel = new stdClass();
+    $job->cancel->requested = true;
+    $job->cancel->requested_at = date('c');
+    json_write_atomic($jobJsonPath, $job);
+  } finally {
+    fclose($lock);
   }
 }
 
@@ -1311,20 +1337,11 @@ if ($action === 'cancel_job') {
       if (!within_dir($jobJsonPath, $jobDir) || !is_file($jobJsonPath)) {
         add_err("job.json fehlt (kann nicht abbrechen).");
       } else {
-        $j = read_json_file($jobJsonPath);
-        if (!is_array($j)) {
-          add_err("job.json ist nicht lesbar (kann nicht abbrechen).");
-        } else {
-          $j['cancel'] = [
-            'requested' => true,
-            'requested_at' => date('c'),
-          ];
-          try {
-            json_write_atomic($jobJsonPath, $j);
-            add_ok("⛔ Abbruch angefordert: " . $jobId);
-          } catch (Throwable $e) {
-            add_err("Konnte Abbruch nicht schreiben: " . $e->getMessage());
-          }
+        try {
+          request_job_cancel($jobJsonPath);
+          add_ok("⛔ Abbruch angefordert: " . $jobId);
+        } catch (Throwable $e) {
+          add_err("Konnte Abbruch nicht schreiben: " . $e->getMessage());
         }
       }
     }

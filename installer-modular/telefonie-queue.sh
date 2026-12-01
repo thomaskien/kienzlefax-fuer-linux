@@ -95,9 +95,9 @@ wait_for_asterisk_cli(){
   return 1
 }
 
-active_channel_count(){
-  asterisk -rx "core show channels count" 2>/dev/null \
-    | awk '/active channels/ {print $1; found=1; exit} END {if (!found) print 0}'
+phone_transport_config(){
+  awk '/^[[:space:]]*\[/ {active=($0 ~ /^\[transport-kfx-phone\][[:space:]]*$/)}
+       active && !/^[[:space:]]*([;#]|$)/ {print}' "$1"
 }
 
 phone_transport_listening(){
@@ -675,7 +675,7 @@ fi
 
 PJSIP_RESTART_REQUIRED="n"
 if [[ "$PHONE_ENABLED" == "y" ]]; then
-  if [[ ! -f "$PJSIP_PHONE" ]] || ! cmp -s "$PJSIP_TMP" "$PJSIP_PHONE"; then
+  if [[ ! -f "$PJSIP_PHONE" ]] || [[ "$(phone_transport_config "$PJSIP_TMP")" != "$(phone_transport_config "$PJSIP_PHONE")" ]]; then
     PJSIP_RESTART_REQUIRED="y"
   fi
   if ! grep -Fxq "$PJSIP_INCLUDE" "$PJSIP_MAIN" 2>/dev/null; then
@@ -689,13 +689,6 @@ if [[ "$PHONE_ENABLED" == "y" ]]; then
   fi
 elif [[ -f "$PJSIP_PHONE" ]] && grep -q '^\[transport-kfx-phone\]' "$PJSIP_PHONE"; then
   PJSIP_RESTART_REQUIRED="y"
-fi
-
-if [[ "$PJSIP_RESTART_REQUIRED" == "y" ]]; then
-  ACTIVE_CHANNELS="$(active_channel_count)"
-  [[ "$ACTIVE_CHANNELS" =~ ^[0-9]+$ ]] || ACTIVE_CHANNELS=0
-  (( ACTIVE_CHANNELS == 0 )) \
-    || die "Asterisk-Neustart fuer den internen SIP-Transport noetig, aber ${ACTIVE_CHANNELS} Kanaele sind aktiv. Spaeter erneut ausfuehren."
 fi
 
 sep "Telefonie-Konfigurationsdateien"
@@ -713,7 +706,7 @@ ensure_include "$QUEUE_RULES_MAIN" "$QUEUE_RULES_INCLUDE" || true
 chmod 0640 "$PJSIP_MAIN" "$PJSIP_PHONE" "$EXTENSIONS_MAIN" "$EXTENSIONS_PHONE" "$QUEUES_PHONE" "$QUEUE_RULES_PHONE" 2>/dev/null || true
 
 if [[ "$PJSIP_RESTART_REQUIRED" == "y" ]]; then
-  sep "Asterisk kontrolliert neu starten (PJSIP-Transportaenderung)"
+  sep "Neustart für den Telefonie-Transport. Aktive Verbindungen werden getrennt."
   systemctl restart asterisk
   wait_for_asterisk_cli 90 || die "Asterisk CLI ist nach dem Neustart nicht bereit."
 else

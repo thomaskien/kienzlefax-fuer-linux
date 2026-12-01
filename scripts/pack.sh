@@ -34,6 +34,13 @@ while IFS= read -r file || [[ -n "$file" ]]; do
   install -m "$mode" "$src" "$dest"
 done <"$manifest"
 
+installer_version="$(sed -n 's/^# Version: //p' "$stage/kienzlefax/installer-modular/kienzlefax-install-modular.sh")"
+web="$stage/kienzlefax/kienzlefax.php"
+[[ -n "$installer_version" ]] &&
+  grep -Fxq " * Version: $installer_version" "$web" &&
+  grep -Fxq "\$APP_VERSION = '$installer_version';" "$web" ||
+  die "Installer und Weboberfläche benötigen dieselbe Releaseversion (PHP-Dateikopf und Footer)."
+
 mkdir -p -- "$(dirname -- "$output")"
 archive="$(mktemp "$output.tmp.XXXXXXXX")"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" kienzlefax

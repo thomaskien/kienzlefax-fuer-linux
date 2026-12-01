@@ -2,9 +2,9 @@
 
 **Faxserver und optionale Asterisk-Telefoniewarteschlange für Arztpraxen und andere kleine Einrichtungen**
 
-**Installerstand:** 3.5.0 · **Zielsystem:** Debian Linux · **Telefonie:** Asterisk/PJSIP
+**Installer und Weboberfläche:** 3.5.2 · **Zielsystem:** Debian Linux · **Telefonie:** Asterisk/PJSIP
 
-[Installationspaket für KienzleFax 3.5.0 herunterladen](https://github.com/thomaskien/kienzlefax-fuer-linux/releases/download/v3.5.0/kienzlefax-3.5.0.tar.gz)
+[Changelog](CHANGELOG.md) · [Veröffentlichte Installationspakete auf GitHub](https://github.com/thomaskien/kienzlefax-fuer-linux/releases)
 
 https://www.kienzlefax.de
 
@@ -38,6 +38,23 @@ Lokale SIP-Passwörter für Telefon-Nebenstellen bleiben bei erneuter Konfigurat
 erhalten; neue Passwörter werden nur nach expliziter Rückfrage erzeugt.
 Für 1&1 stehen getrennte UDP- und TLS-Templates zur Verfügung. Bei aktivierter Telefoniewarteschlange
 kann außerdem ein separater WireGuard-Telefonie-Installer für die Ausführung im Anschluss gewählt werden.
+
+### DynDNS für den SIP-Trunk
+
+Bei einem öffentlichen Hostnamen übernimmt Asterisk dessen IPv4-Adresse für die
+SIP-Signalisierung und die Medienverbindung. Der Installer aktiviert dafür in
+`/etc/asterisk/dnsmgr.conf` die Aktualisierung alle 300 Sekunden. Das gilt auch im
+reinen Telefoniebetrieb. Bei einem regulären Update mit 1&1-TLS das Modul
+`pjsip-provider.sh` mit aktualisieren, damit UDP und TLS beide Adressen erhalten.
+
+Mit `sudo asterisk -rx 'dnsmgr status'` lassen sich Intervall und Anzahl der
+überwachten Einträge prüfen. Meldet ein bestehender Transport nach dem Neuladen
+zu wenige Einträge, startet der Installer Asterisk neu und prüft die überwachten Einträge.
+Erforderliche Neustarts im Installer trennen laufende Gespräche, wartende Anrufer und
+Faxverbindungen. Am Ende des Installerlaufs prüft das Provider-Modul die eingerichteten
+Fax- und Telefonieleitungen. Für ausstehende Registrierungen stößt es eine neue Anmeldung
+an. Bleibt sie nach 30 Sekunden erfolglos, startet es Asterisk einmal neu und prüft
+die Registrierungen erneut. Beim regulären Online-Update die geänderten Module aktualisieren.
 
 ### Fonial/Plusnet und voip2gsm
 
@@ -77,11 +94,11 @@ Dateien direkt aus dem Arbeitsverzeichnis und erfasst damit auch uncommittete un
 noch ungetrackte Änderungen.
 
 Auf dem Debian-Zielsystem in ein leeres Verzeichnis entpacken und den Installer
-als `root` starten. Für das Installationspaket 3.5.0 gilt folgender Aufruf.
+als `root` starten. Für das Installationspaket 3.5.2 gilt folgender Aufruf.
 
 ```bash
 mkdir -p /opt/kombi
-tar -xzf /absoluter/pfad/kienzlefax-3.5.0.tar.gz -C /opt/kombi
+tar -xzf /absoluter/pfad/kienzlefax-3.5.2.tar.gz -C /opt/kombi
 bash /opt/kombi/kienzlefax/kienzlefax-installer.sh
 ```
 
@@ -186,13 +203,27 @@ Quellnetzbegrenzung, starke Passwörter und gegebenenfalls Angriffsschutz selbst
 Webports `80/443` der Fax-Vollinstallation dürfen wegen der enthaltenen Patientendaten nicht ins
 Internet weitergeleitet werden.
 
+## Faxdrucker im LAN und über WireGuard
+
+Ab 3.5.2 dürfen Clients auf die freigegebenen Faxdrucker zugreifen, wenn die Firewall
+die Verbindung zum Faxserver auf TCP-Port 631 erlaubt. Für den ersten Faxdrucker lautet
+die IPP-Adresse `ipp://SERVER:631/printers/fax1`. Für weitere Arbeitsplätze entsprechend
+`fax2` bis zur eingerichteten Druckeranzahl verwenden.
+
+Auf dem Mac unter **Drucker & Scanner → Drucker hinzufügen → IP** die erreichbare
+Serveradresse, das Protokoll **IPP** und die Warteliste `printers/fax1` eintragen.
+Unter Windows 11 beim manuellen Hinzufügen **IPP-Gerät** wählen und die vollständige
+IPP-Adresse angeben. Über einen gerouteten VPN-Tunnel funktioniert die Einrichtung
+per Adresse auch ohne die lokale Bonjour-Suche.
+
 ## Optionale WireGuard-Telefonie
 
 Der WireGuard-Folgeinstaller wird nur nach vorheriger Auswahl und erst nach Abschluss der
 Hauptinstallation gestartet. Er erzeugt FRITZ!Box-Konfigurationen ohne Routing, NAT oder
 Firewallregeln. Wird der interne Asterisk-Transport auf WireGuard umgestellt, speichert er Interface,
 VPN-IP, Netz und SIP-Port dauerhaft in `/etc/kienzlefax-installer.env`. Ein Asterisk-Neustart erfolgt
-nur ohne aktive Kanäle; anschließend werden Transport und tatsächlich geöffneter UDP-Socket geprüft.
+bei der gewählten Umstellung auch mit aktiven Kanälen. Anschließend prüft der Folgeinstaller
+den Transport und den tatsächlich geöffneten UDP-Socket.
 
 **Einfach was ausdrucken auf einem der faxdrucker:**
 

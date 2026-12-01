@@ -12,6 +12,9 @@ Stand:  2026-07-07
 Autor:  Dr. Thomas Kienzle
 
 Changelog (komplett):
+- Installer 3.5.1: Vom alten Webinterface als Liste gespeicherte leere
+  Ergebnisobjekte werden beim Lesen wiederhergestellt. Ein Hangup überschreibt
+  kein zwischenzeitlich eingetroffenes AGI-Ergebnis.
 - 1.2.4:
   - Live-Status-Felder (faxstat -sal) in job.json (HylaFAX).
   - Reboot-sicherer Lock via flock.
@@ -176,7 +179,13 @@ def safe_mkdir(p: Path) -> None:
 
 def read_json(p: Path) -> Dict[str, Any]:
     with p.open("r", encoding="utf-8") as f:
-        return json.load(f)
+        job = json.load(f)
+    if not isinstance(job, dict):
+        raise ValueError("job.json must contain an object")
+    # Older PHP cancel requests serialized an empty result object as [].
+    if job.get("result") == []:
+        job["result"] = {}
+    return job
 
 def acquire_job_lock(jobdir: Path) -> int:
     lock_path = jobdir / ".job.lock"
@@ -1331,8 +1340,7 @@ def step_cancel_processing() -> None:
         except Exception:
             continue
 
-        c = job.get("cancel") or {}
-        if not bool(c.get("requested")):
+        if not cancel_requested(job):
             continue
 
         jobid = str(job.get("job_id") or jdir.name)
@@ -1340,48 +1348,41 @@ def step_cancel_processing() -> None:
         if str(job.get("status") or "").upper() in ("CANCELLED", "FAILED", "OK"):
             continue
 
-        if _job_is_active_calling(job):
-            chans = _find_channels_for_job(jobid)
-            if chans:
-                pref = [x for x in chans if x.startswith("PJSIP/")] + [x for x in chans if x.startswith("Local/")] + chans
-                done = False
-                for ch in pref:
-                    try:
-                        if ami_hangup_channel(ch):
-                            log(f"cancel: hangup sent jobid={jobid} channel={ch}")
-                            done = True
-                            break
-                    except Exception as e:
-                        log(f"cancel: hangup error jobid={jobid} channel={ch}: {e}")
-                if not done:
-                    log(f"cancel: no hangup success jobid={jobid} chans={chans}")
+        chans = _find_channels_for_job(jobid) if _job_is_active_calling(job) else []
+        if chans:
+            ordered = sorted(chans, key=lambda ch: (not ch.startswith("PJSIP/"), not ch.startswith("Local/")))
+            for ch in ordered:
+                try:
+                    if ami_hangup_channel(ch):
+                        log(f"cancel: hangup sent jobid={jobid} channel={ch}")
+                        break
+                except Exception as e:
+                    log(f"cancel: hangup error jobid={jobid} channel={ch}: {e}")
             else:
-                log(f"cancel: no channels found jobid={jobid}; finalizing CANCELLED")
-                job["status"] = "CANCELLED"
-                job.setdefault("result", {})["reason"] = "cancelled"
-                job.setdefault("cancel", {})
-                job["cancel"]["handled_at"] = now_iso()
-                job["end_time"] = now_iso()
-                job["finalized_at"] = job.get("finalized_at") or job["end_time"]
-                job["updated_at"] = job["end_time"]
-                write_json(jp, job)
+                log(f"cancel: no hangup success jobid={jobid} chans={chans}")
                 continue
 
-            job.setdefault("cancel", {})
-            job["cancel"]["handled_at"] = now_iso()
+        # A Hangup can trigger dial_end/send_end before the AMI response arrives.
+        lock_fd = None
+        try:
+            lock_fd = acquire_job_lock(jdir)
+            job = read_json(jp)
+            if not cancel_requested(job) or _st_norm(job) in ("CANCELLED", "FAILED", "OK"):
+                continue
+            mark_cancel_handled(job)
             job["updated_at"] = now_iso()
+            if not chans:
+                job["status"] = "CANCELLED"
+                job.setdefault("result", {})["reason"] = "cancelled"
+                job["end_time"] = job["updated_at"]
+                job["finalized_at"] = job.get("finalized_at") or job["end_time"]
             write_json(jp, job)
-            continue
-
-        job["status"] = "CANCELLED"
-        job.setdefault("result", {})["reason"] = "cancelled"
-        job.setdefault("cancel", {})
-        job["cancel"]["handled_at"] = now_iso()
-        job["end_time"] = now_iso()
-        job["finalized_at"] = job.get("finalized_at") or job["end_time"]
-        job["updated_at"] = job["end_time"]
-        write_json(jp, job)
-        log(f"cancel: finalized CANCELLED jobid={jobid}")
+            if not chans:
+                log(f"cancel: finalized CANCELLED jobid={jobid}")
+        except (OSError, ValueError) as e:
+            log(f"cancel: cannot update {jobid}: {e}")
+        finally:
+            release_job_lock(lock_fd)
 
 def step_finalize_processing() -> None:
     global _next_submit_ts

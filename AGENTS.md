@@ -10,6 +10,7 @@ Diese Datei fasst die Projektvorgaben zusammen. Sie dient als verbindliche Arbei
 - Wenn eine passende Basisdatei fehlt oder unklar ist, vor größeren Änderungen Rückfrage halten.
 - Bestehende Funktionalität darf nicht verloren gehen.
 - Versionen semantisch inkrementieren; bei Installer-Änderungen zuletzt `+0.0.1`.
+- Hauptinstaller und Weboberfläche verwenden ab 3.5.2 dieselbe Releaseversion. Beim Versionswechsel auch den sichtbaren PHP-Footer und den Paketnamen aktualisieren.
 - Neue Versionen nur nach sorgfältiger Besprechung und expliziter Freigabe.
 - Bei Installer-Änderungen den vollständigen Changelog oben fortführen, nicht entfernen.
 - Wenn ein Installer oder Modul als Antwort ausgegeben wird: vollständige Datei ausgeben, nicht nur Diffs, sofern nicht ausdrücklich anders verlangt.
@@ -83,7 +84,7 @@ Diese Datei fasst die Projektvorgaben zusammen. Sie dient als verbindliche Arbei
 ## Asterisk
 
 - Asterisk wird aus Source installiert, wenn noch nicht vorhanden oder wenn der Nutzer Rebuild bestätigt.
-- Build-Ablauf: `git clone/fetch/checkout`, `./configure --with-pjproject-bundled`, nichtinteraktive Aktivierung der Fax-Module per `menuselect/menuselect`, optional manuelle Menuepruefung nur wenn am Anfang gewaehlt, ressourcenschonendes `make` mit max. 2 Jobs und Fallback auf `make -j1`, `make install`, `make samples`, `make config`, `ldconfig`, kontrollierter echter Asterisk-Neustart ohne aktive Kanaele.
+- Build-Ablauf: `git clone/fetch/checkout`, `./configure --with-pjproject-bundled`, nichtinteraktive Aktivierung der Fax-Module per `menuselect/menuselect`, optional manuelle Menuepruefung nur wenn am Anfang gewaehlt, ressourcenschonendes `make` mit max. 2 Jobs und Fallback auf `make -j1`, `make install`, `make samples`, `make config`, `ldconfig`, kontrollierter echter Asterisk-Neustart. Ein erforderlicher Neustart im Installer trennt auch aktive Telefonate und Faxe. Nach der erneuten SIP-Anmeldung wird der Registrierungsstatus geprüft.
 - `make menuselect` wird standardmaessig nicht geoeffnet; falls es manuell geoeffnet wird, im Hinweis klar sagen: Beenden/Speichern mit `X`.
 - Auf frischen Raspberry-Pi-OS/Systemd-Systemen darf `systemd-sysv-install enable asterisk` den Installer nicht blockieren; der Installer stellt deshalb eine native `/etc/systemd/system/asterisk.service` sicher und fuehrt `make config` nur mit Timeout aus.
 - Asterisk/pjproject kann auf Raspberry Pi bei zu viel Parallelisierung mit unspezifischem `Error 2` abbrechen; Installer nicht mit `make -j$(nproc)` bauen lassen, sondern max. 2 Jobs und automatischer Retry `make -j1`.
