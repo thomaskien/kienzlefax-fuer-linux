@@ -3,10 +3,13 @@
 set -euo pipefail
 
 die(){ echo "Fehler: $*" >&2; exit 1; }
-[[ $# == 2 && "$1" == --output && "$2" == /* ]] || die "Aufruf: bash scripts/pack.sh --output /absoluter/pfad/kienzlefax.tar.gz"
+root="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+if [[ $# == 1 && "$1" == --pruefen ]]; then
+  exec python3 -IB "$root/installer-modular/modulschnittstelle.py" --paket-intern
+fi
+[[ $# == 2 && "$1" == --output && "$2" == /* ]] || die "Aufruf: bash scripts/pack.sh --pruefen oder --output /absoluter/pfad/kienzlefax-3.5.4.tar.gz"
 output="$2"
 [[ ! -d "$output" ]] || die "Ausgabe ist ein Verzeichnis: $output"
-root="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 manifest="$root/installer-modular/package-files.txt"
 [[ -f "$manifest" && -s "$manifest" && ! -L "$manifest" && ! -L "$root/installer-modular" ]] || die "Paketliste fehlt oder ist ungültig: $manifest"
 
@@ -40,6 +43,8 @@ web="$stage/kienzlefax/kienzlefax.php"
   grep -Fxq " * Version: $installer_version" "$web" &&
   grep -Fxq "\$APP_VERSION = '$installer_version';" "$web" ||
   die "Installer und Weboberfläche benötigen dieselbe Releaseversion (PHP-Dateikopf und Footer)."
+python3 -IB "$stage/kienzlefax/installer-modular/modulschnittstelle.py" --paket-intern ||
+  die "Modulmanifest, Nutzdateien oder Prüfsummen ungültig."
 
 mkdir -p -- "$(dirname -- "$output")"
 archive="$(mktemp "$output.tmp.XXXXXXXX")"

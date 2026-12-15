@@ -1,5 +1,24 @@
 # KienzleFax – Changelog
 
+## 3.5.4 · 15. Dezember 2026
+
+Seit dem letzten GitHub-Release 3.5.2 sind der KIM-Versand, die Telekom-SIP-Vorlage und die gemeinsame Modulschnittstelle hinzugekommen. Die Änderungen aus dem lokalen Zwischenstand 3.5.3 sind in diesem Paket enthalten.
+
+- **Modulschnittstelle 1 ab Universalinstaller 1.13.** Das Paket unterstützt alle sieben Kombinationen von Fax, KIM und Telefoniebasis. Der direkte Start ohne Parameter öffnet weiterhin das eigenständige Menü.
+- **Bestandsschutz.** `--update` übernimmt die bisherigen Rollen, SIP-Netzfreigaben, Rufwege, Drucker und Dienstzustände. Asterisk wird dabei weder neu gebaut noch neu gestartet. Bei belegten Kanälen oder laufendem KIM-Versand meldet der Installer Code 4. Das Update kann später erneut gestartet werden.
+- **Wiederherstellung.** Vor der Aktivierung sichert der Installer die Programmdateien. Scheitert die Aktivierung, stellt er den vorherigen Stand und die Dienstzustände wieder her. Nach einer Unterbrechung stößt ein erneuter Aufruf mit `--update` die Wiederherstellung an. Code 5 bestätigt die Rücknahme. Bei Code 6 ist die Anlage zu prüfen.
+- **Rollenwechsel.** `--konfigurieren` ergänzt auf Wunsch weitere Funktionen. Das Abschalten einer Funktion im Menü erfordert eine eigene Bestätigung. Die Praxisqueue einer vorhandenen KienzleFon-Anbindung bleibt geschützt.
+- **Paket und Status.** `modul.json` beschreibt den Installer und seine Funktionen. `--status` meldet den lokalen Bestand als JSON. Nach erfolgreicher Funktionsprüfung schreibt der Installer die technischen Metadaten atomar nach `/var/lib/kienzle/kienzlefax.json`.
+
+Für den Universalinstaller die Dateien `kienzlefax-3.5.4.tar.gz` und `kienzlefax-3.5.4.tar.gz.sha256` zusammen im Verzeichnis `pakete/` ablegen. Die [Anleitung zu Installation und Update](readme.md#modulschnittstelle-1-ab-kienzlefax-354) beschreibt auch die Erkennung älterer Installationen.
+
+## 3.5.3 · Lokaler Zwischenstand vom 13. Dezember 2026
+
+- **KIM-Versand.** Eigene KIM-Drucker und PDF-Ordner öffnen den KIM-Dialog. Empfänger lassen sich im TI-Verzeichnis suchen, als Praxisfavoriten speichern oder direkt eintragen. Textvorlagen liefern Betreff und Nachricht.
+- **Nachvollziehbarkeit.** Jede Adresse erhält eine eigene Nachricht mit den ausgewählten PDFs. Fax und KIM haben getrennte Protokolle und Fehlerlisten. Jeder KIM-Versuch erhält einen PDF-Bericht. Bei unklarer Annahme folgt einmalig ein automatischer Wiederholungsversuch. Dadurch sind Doppelzustellungen möglich.
+- **Installation.** Der Hauptinstaller unterstützt KIM allein, mit Fax und mit der Telefoniewarteschlange ohne Faxnummer. SMTP und LDAPS benötigen eine Bestätigung der Zertifikate bei der Einrichtung und bei Zertifikatswechseln.
+- **Telekom.** Das SIP-Profil für Fax und Telefonie trennt die internationale Rufnummer von der anschlussbezogenen Anmeldung oder der Anmeldung mit E-Mail-Alias.
+
 ## 3.5.2 · 1. Dezember 2026
 
 - **Faxdrucker über IPP.** Alle Clients, die den Faxserver laut Firewall auf TCP-Port 631 erreichen dürfen, können die Druckerliste abrufen und drucken. Das gilt auch für Windows und macOS über WireGuard. Für den ersten Drucker lautet die Adresse `ipp://SERVER:631/printers/fax1`. Die separaten CUPS-Regeln für die Administration bleiben erhalten.

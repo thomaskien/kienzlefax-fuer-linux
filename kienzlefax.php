@@ -3,11 +3,13 @@
  * kienzlefax.php
  * Producer Web-UI (sendet NICHT selbst).
  *
- * Version: 3.5.2
+ * Version: 3.5.4
  * Author: Dr. Thomas Kienzle
  * Stand: 2026-12-01
  *
  * Changelog (komplett):
+ * - 3.5.4 (2026-12-13): Gemeinsamer Versionsstand für Modulschnittstelle 1.
+ * - 3.5.3 (2026-12-13): KIM-Versand, TI-Suche, Favoriten, Vorlagen und Einzelberichte.
  * - 3.5.2 (2026-12-01): Der Footer zeigt die gemeinsame KienzleFax-Releaseversion.
  * - Installer 3.5.1: Der Jobabbruch erhält JSON-Objekte, Listen und bereits
  *   gespeicherte Abbruchdaten und verwendet dieselbe Jobsperre wie das Status-AGI.
@@ -227,12 +229,20 @@ $SOURCE_KINDS = [];
 foreach ($SOURCE_DEFS as $sourceDef) {
   $sid = (string)$sourceDef['id'];
   $ALLOW_SOURCES[$sid] = (string)$sourceDef['path'];
-  $SOURCE_LABELS[$sid] = (string)$sourceDef['label'];
+  $SOURCE_LABELS[$sid] = $sid === 'sendefehler' ? 'Sendefehler Fax' : (string)$sourceDef['label'];
   $SOURCE_KINDS[$sid] = (string)$sourceDef['kind'];
 }
 if ($DEFAULT_SOURCE === '' || !isset($ALLOW_SOURCES[$DEFAULT_SOURCE])) {
   $DEFAULT_SOURCE = (string)(array_key_first($ALLOW_SOURCES) ?? 'fax1');
 }
+
+function is_kim_source(string $id): bool {
+  return in_array($GLOBALS['SOURCE_KINDS'][$id] ?? '', ['kim_printer','kim_dropin'], true);
+}
+
+$kimEnabled = count(array_filter(array_keys($ALLOW_SOURCES), 'is_kim_source')) > 0;
+$faxEnabled = count(array_filter(array_keys($ALLOW_SOURCES), static fn($id) => !is_kim_source($id))) > 0;
+$kimDir = '/var/lib/kienzlekim';
 
 $EXCLUDE_SUFFIXES = ['__OK.pdf', '__FAILED.pdf'];
 $EXCLUDE_CONTAINS = ['__REPORT__'];
@@ -244,7 +254,7 @@ $MAX_ARCHIVE_LIST = 25;
 $MAX_INBOX_LIST   = 200;
 
 $APP_TITLE   = 'kienzlefax';
-$APP_VERSION = '3.5.2';
+$APP_VERSION = '3.5.4';
 $APP_AUTHOR  = 'Dr. Thomas Kienzle';
 
 // Audio-Datei (liegt neben dieser PHP)
@@ -970,12 +980,14 @@ function build_active_jobs_payload(array $activePreview): array {
 // -------------------- Grundvalidierung --------------------
 try {
   ensure_dir($BASE);
-  ensure_dir($DIR_STAGING);
-  ensure_dir($DIR_QUEUE);
-  ensure_dir($DIR_PROC);
-  ensure_dir($DIR_ARCHIVE);
-  ensure_dir($DIR_FAIL_IN);
-  ensure_dir($DIR_FAIL_REP);
+  if ($faxEnabled) {
+    ensure_dir($DIR_STAGING);
+    ensure_dir($DIR_QUEUE);
+    ensure_dir($DIR_PROC);
+    ensure_dir($DIR_ARCHIVE);
+    ensure_dir($DIR_FAIL_IN);
+    ensure_dir($DIR_FAIL_REP);
+  }
 } catch (Throwable $e) {
   http_response_code(500);
   echo "kienzlefax: Verzeichnisse unvollständig: " . h($e->getMessage());
@@ -988,6 +1000,14 @@ if ($download !== '') {
   $type = $download;
   $src = (string)($_GET['src'] ?? '');
   $file = (string)($_GET['file'] ?? '');
+
+  if ($type === 'kim-report' && $kimEnabled) {
+    $id = (int)($_GET['id'] ?? 0);
+    $path = "$kimDir/$id.pdf";
+    if ($id < 1 || !within_dir($path, $kimDir) || is_link($path)) { http_response_code(404); exit; }
+    send_file_pdf($path, "KIM-Sendebericht-$id.pdf");
+  }
+  if (!$faxEnabled && $type !== 'srcpdf') { http_response_code(404); exit; }
 
   if ($type === 'srcpdf') {
     if (!isset($GLOBALS['ALLOW_SOURCES'][$src])) { http_response_code(400); echo "Bad src"; exit; }
@@ -1041,8 +1061,7 @@ if ($download !== '') {
 }
 
 // -------------------- DB --------------------
-$pdo = open_db($DB_PATH);
-$contacts = get_contacts($pdo);
+$pdo = $faxEnabled ? open_db($DB_PATH) : null;
 
 // -------------------- Flash --------------------
 $flash = ['ok' => [], 'err' => []];
@@ -1052,12 +1071,116 @@ function add_err(string $m): void { $GLOBALS['flash']['err'][] = $m; }
 // -------------------- POST Actions --------------------
 $action = (string)($_POST['action'] ?? '');
 
+function kim_command(string $command, array $data): array {
+  $process = proc_open(['/usr/bin/python3', '-I', '/usr/local/bin/kienzlekim.py', $command],
+                       [['pipe','r'], ['pipe','w'], ['file','/dev/null','a']], $pipes);
+  if (!is_resource($process)) return ['error' => 'KIM-Dienst nicht verfügbar.'];
+  fwrite($pipes[0], json_encode($data, JSON_THROW_ON_ERROR));
+  fclose($pipes[0]);
+  $response = stream_get_contents($pipes[1]);
+  fclose($pipes[1]);
+  $status = proc_close($process);
+  $decoded = json_decode($response, true);
+  if ($status !== 0 || !is_array($decoded)) return ['error' => 'Keine Antwort vom KIM-Dienst. Bitte Sendeprotokoll prüfen.'];
+  return $decoded;
+}
+
+function kim_update_book(PDO $db, string $action): void {
+  $id = (int)($_POST['id'] ?? 0);
+  $favorite = str_starts_with($action, 'kim_favorite');
+  $table = $favorite ? 'favorites' : 'templates';
+  if (str_ends_with($action, '_delete')) {
+    $db->prepare("DELETE FROM $table WHERE id=?")->execute([$id]);
+    return;
+  }
+  $label = trim((string)($_POST['label'] ?? ''));
+  $value = (string)($_POST['value'] ?? '');
+  if ($label === '' || trim($value) === '' || preg_match('/[\r\n]/', $label)) {
+    throw new InvalidArgumentException('Bitte beide Felder ausfüllen.');
+  }
+  if ($favorite) {
+    $value = trim($value);
+    if (!filter_var($value, FILTER_VALIDATE_EMAIL)) throw new InvalidArgumentException('KIM-Adresse ungültig.');
+  }
+  [$first, $second] = $favorite ? ['name','address'] : ['subject','body'];
+  if ($id > 0) {
+    $db->prepare("UPDATE $table SET $first=?, $second=? WHERE id=?")->execute([$label, $value, $id]);
+  } else {
+    $db->prepare("INSERT INTO $table ($first,$second) VALUES (?,?)")->execute([$label, $value]);
+  }
+}
+
+$kimDb = null;
+$kimErrors = $kimQueued = $kimSending = 0;
+$kimOpen = "state IN ('failed','uncertain') AND NOT EXISTS
+            (SELECT 1 FROM deliveries r WHERE r.retry_of=d.id)";
+if ($kimEnabled) {
+  session_start(['cookie_httponly'=>true, 'cookie_samesite'=>'Strict']);
+  $kimToken = $_SESSION['kim_token'] ??= bin2hex(random_bytes(32));
+  session_write_close();
+  try {
+    if (!is_file("$kimDir/kim.sqlite")) throw new RuntimeException();
+    $kimDb = new PDO("sqlite:$kimDir/kim.sqlite", null, null, [
+      PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
+    ]);
+    $kimDb->exec('PRAGMA busy_timeout=10000');
+    $kimErrors = (int)$kimDb->query("SELECT count(*) FROM deliveries d WHERE $kimOpen")->fetchColumn();
+    $kimQueued = (int)$kimDb->query("SELECT count(*) FROM deliveries WHERE state='queued'")->fetchColumn();
+    $kimSending = (int)$kimDb->query("SELECT count(*) FROM deliveries WHERE state='sending'")->fetchColumn();
+  } catch (Throwable $e) {
+    $kimDb = null;
+    add_err('KIM-Datenbank nicht verfügbar. Installation prüfen.');
+  }
+}
+$postSource = (string)($_POST['src'] ?? '');
+if (str_starts_with($action, 'kim_') || ($action === 'delete_source_files' && is_kim_source($postSource))) {
+  if (!$kimDb || !hash_equals($kimToken, (string)($_POST['token'] ?? ''))) {
+    http_response_code(403);
+    exit('KIM-Sitzung ungültig. Bitte die Seite neu laden.');
+  }
+  if ($action === 'kim_search') {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(kim_command('search', ['query'=>(string)($_POST['query'] ?? '')]));
+    exit;
+  }
+  if ($action === 'kim_submit' || $action === 'kim_retry') {
+    $retry = $action === 'kim_retry';
+    if (!$retry && empty($_POST['selection_complete'])) {
+      // Bei Überschreitung von max_input_vars schneidet PHP die Auswahl sonst still ab.
+      add_err('Auswahl unvollständig. Bitte weniger PDFs oder Empfänger auf einmal auswählen.');
+    } elseif (!$retry && (!is_kim_source($postSource) || empty($_POST['files']) || empty($_POST['recipients']))) {
+      add_err('Bitte eine KIM-Quelle, Empfänger und PDF auswählen.');
+    } else {
+      $reply = kim_command($retry ? 'retry' : 'submit', $_POST);
+      if (isset($reply['error'])) {
+        add_err((string)$reply['error']);
+      } else {
+        header('Location: ?view=kim-log', true, 303);
+        exit;
+      }
+    }
+  }
+  if (in_array($action, ['kim_favorite_save','kim_favorite_delete','kim_template_save','kim_template_delete'], true)) {
+    try {
+      kim_update_book($kimDb, $action);
+      header('Location: ?view=' . (str_starts_with($action, 'kim_favorite') ? 'kim-favorites' : 'kim-templates'), true, 303);
+      exit;
+    } catch (InvalidArgumentException $e) {
+      add_err($e->getMessage());
+    } catch (PDOException $e) {
+      add_err('Speichern fehlgeschlagen. KIM-Adresse oder Betreff bereits vorhanden?');
+    }
+  }
+}
+
+if (!$faxEnabled && !str_starts_with($action, 'kim_') && $action !== 'delete_source_files') $action = '';
+
 if ($action === 'create_jobs') {
   $src = (string)($_POST['src'] ?? '');
   $selected = $_POST['files'] ?? [];
   if (!is_array($selected)) $selected = [];
 
-  if (!isset($ALLOW_SOURCES[$src])) {
+  if (!isset($ALLOW_SOURCES[$src]) || is_kim_source($src)) {
     add_err("Ungültige Quelle.");
   } else {
     $recipientData = collect_recipients_from_post($pdo);
@@ -1351,11 +1474,14 @@ if ($action === 'cancel_job') {
 // -------------------- View / Source --------------------
 $view = (string)($_GET['view'] ?? '');
 $src  = (string)($_GET['src'] ?? $DEFAULT_SOURCE);
-if ($view === '' && !isset($ALLOW_SOURCES[$src])) $src = $DEFAULT_SOURCE;
+if (!isset($ALLOW_SOURCES[$src])) $src = $DEFAULT_SOURCE;
+if (!$faxEnabled && !str_starts_with($view, 'kim-')) $view = '';
+$kimSource = is_kim_source($src);
+if ($view === '' && $kimSource && !$kimDb) $view = 'kim-offline';
 
 // -------------------- Sidebar Data --------------------
-$queueJobs = list_job_dirs($DIR_QUEUE);
-$procJobs  = list_job_dirs($DIR_PROC);
+$queueJobs = $faxEnabled ? list_job_dirs($DIR_QUEUE) : [];
+$procJobs  = $faxEnabled ? list_job_dirs($DIR_PROC) : [];
 
 function read_job_meta(string $jobDir): ?array {
   return read_json_file($jobDir . '/job.json');
@@ -1371,10 +1497,10 @@ foreach (array_reverse($queueJobs) as $jid) {
   $activePreview[] = ['id' => $jid, 'where' => 'queue', 'meta' => read_job_meta($GLOBALS['DIR_QUEUE'] . '/' . $jid)];
 }
 
-$failCount = count_json_files($DIR_FAIL_REP, 999);
+$failCount = $faxEnabled ? count_json_files($DIR_FAIL_REP, 999) : 0;
 $hasFails = ($failCount > 0);
-$inboxFaxSummary = summarize_inbox_pdfs($DIR_FAX_INBOX);
-$inboxScanSummary = summarize_inbox_pdfs($DIR_SCAN_INBOX);
+$inboxFaxSummary = $faxEnabled ? summarize_inbox_pdfs($DIR_FAX_INBOX) : ['count'=>0, 'latest_mtime'=>0];
+$inboxScanSummary = $faxEnabled ? summarize_inbox_pdfs($DIR_SCAN_INBOX) : ['count'=>0, 'latest_mtime'=>0];
 $inboxFaxCount = (int)$inboxFaxSummary['count'];
 $inboxScanCount = (int)$inboxScanSummary['count'];
 $inboxTotalCount = $inboxFaxCount + $inboxScanCount;
@@ -1385,8 +1511,9 @@ $ajax = (string)($_GET['ajax'] ?? '');
 if ($ajax === 'status') {
   $payload = [
     'now' => date('c'),
-    'queue_count' => count($queueJobs),
-    'processing_count' => count($procJobs),
+    'queue_count' => count($queueJobs) + $kimQueued,
+    'kim_errors' => $kimErrors,
+    'processing_count' => count($procJobs) + $kimSending,
     'fail_count' => $failCount,
     'inbox_counts' => [
       'fax' => $inboxFaxCount,
@@ -1405,7 +1532,12 @@ if ($ajax === 'status') {
 }
 
 // -------------------- Contact Map --------------------
-$contacts = get_contacts($pdo);
+$contacts = $pdo ? get_contacts($pdo) : [];
+$templates = [];
+if ($kimSource && $view === '' && $kimDb) {
+  $contacts = $kimDb->query("SELECT id,name,address AS number FROM favorites ORDER BY name COLLATE NOCASE")->fetchAll();
+  $templates = $kimDb->query("SELECT * FROM templates ORDER BY subject COLLATE NOCASE")->fetchAll();
+}
 $contactMap = [];
 foreach ($contacts as $c) {
   $contactMap[(string)$c['id']] = ['name' => (string)$c['name'], 'number' => (string)$c['number']];
@@ -1418,6 +1550,9 @@ foreach ($contacts as $c) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title><?=h($APP_TITLE)?></title>
+  <?php if ($view === 'kim-log' && !$action && $kimDb && $kimDb->query("SELECT 1 FROM deliveries WHERE report=0 LIMIT 1")->fetchColumn()): ?>
+    <meta http-equiv="refresh" content="5">
+  <?php endif; ?>
   <style>
     :root{
       --bg:#f7f7ff; --card:#fff; --ink:#131a2a; --mut:#566070; --line:#e6e8f0;
@@ -1593,6 +1728,12 @@ foreach ($contacts as $c) {
     footer a{ color:inherit; font-weight:900; text-decoration:none; }
     footer a:hover{ text-decoration:underline; }
 
+    .kim-entry{overflow-wrap:anywhere; margin-bottom:12px}
+    .kim-search{display:flex; align-items:center; gap:8px; margin:6px 0}
+    .kim-results button{display:block; text-align:left; width:100%; white-space:normal; overflow-wrap:anywhere; margin:4px 0}
+    .kim-form select, .kim-form input[type=text]{min-width:0; max-width:100%}
+    .kim-form textarea{min-height:110px}
+    .card, .recipient-row > div, .row > *{min-width:0}
     @media (max-width: 820px){
       .wrap{ grid-template-columns: 1fr; }
       .recipient-row, .actionrow, .row{ grid-template-columns: 1fr; }
@@ -1607,14 +1748,14 @@ foreach ($contacts as $c) {
       <div class="logo"></div>
       <div>
         <div style="font-size:18px; line-height:1;"><?=h($APP_TITLE)?></div>
-        <div class="mut" style="font-size:13px; margin-top:3px;">Der ideale Faxserver für Arztpraxen</div>
+        <div class="mut" style="font-size:13px; margin-top:3px;"><?=$kimEnabled ? ($faxEnabled ? 'Fax und KIM für die Praxis' : 'KIM-Versand für die Praxis') : 'Der ideale Faxserver für Arztpraxen'?></div>
       </div>
     </div>
     <div class="kpis">
       <a class="pill" href="<?=h($_SERVER['REQUEST_URI'] ?? '/')?>">🔄 refresh</a>
       <span id="soundBell" class="pill bell" title="Fehlerton: an/aus">🔔</span>
-      <span class="pill">⏳ queue <b id="kpiQueue"><?=count($queueJobs)?></b></span>
-      <span class="pill">⚙️ processing <b id="kpiProc"><?=count($procJobs)?></b></span>
+      <span class="pill">⏳ queue <b id="kpiQueue"><?=count($queueJobs)+$kimQueued?></b></span>
+      <span class="pill">⚙️ processing <b id="kpiProc"><?=count($procJobs)+$kimSending?></b></span>
     </div>
   </div>
 </header>
@@ -1629,6 +1770,7 @@ foreach ($contacts as $c) {
         <?php $t = (string)$sourceDef['id']; ?>
         <a class="tab <?=($view==='' && $src===$t)?'active':''?>" href="?src=<?=h($t)?>">📄 <?=h(source_label($t))?></a>
       <?php endforeach; ?>
+      <?php if ($faxEnabled): ?>
       <span class="inbox-tab-row">
       <a id="inboxTab" class="tab inbox-tab <?=($view==='inbox')?'active':''?>" href="?view=inbox" title="Eingänge: Fax <?=$inboxFaxCount?>, Scan <?=$inboxScanCount?>">
         📥 Eingänge
@@ -1638,18 +1780,26 @@ foreach ($contacts as $c) {
           <span class="inbox-badge <?=h(inbox_badge_class($inboxScanCount))?>" data-inbox-count="scan" data-inbox-compact="1" title="Scan-Eingang"><?=h((string)$inboxScanCount)?></span>
         </span>
       </span>
-      <a class="tab <?=($view==='sendelog')?'active':''?>" href="?view=sendelog">✅ Sendeprotokoll</a>
+      <a class="tab <?=($view==='sendelog')?'active':''?>" href="?view=sendelog">✅ Sendeprotokoll Fax</a>
       <a class="tab <?=($view==='phonebook')?'active':''?>" href="?view=phonebook">📇 Telefonbuch</a>
-      <a id="failTab" class="tab <?=($view==='sendefehler-berichte')?'active':''?> <?=($hasFails ? 'pulse-danger' : '')?>" href="?view=sendefehler-berichte" title="Fehlerberichte (<?=$failCount?>)">⚠️ Fehlerberichte</a>
+      <a id="failTab" class="tab <?=($view==='sendefehler-berichte')?'active':''?> <?=($hasFails ? 'pulse-danger' : '')?>" href="?view=sendefehler-berichte" title="Fehlerberichte (<?=$failCount?>)">⚠️ Fehlerberichte Fax</a>
+      <?php endif; ?>
+      <?php if ($kimEnabled): ?>
+        <a id="kimFailTab" class="tab <?=$view==='kim-errors'?'active':''?> <?=$kimErrors ? 'pulse-danger' : ''?>" href="?view=kim-errors">⚠️ Sendefehler KIM <span><?=$kimErrors?></span></a>
+        <a class="tab <?=$view==='kim-log'?'active':''?>" href="?view=kim-log">✅ Sendeprotokoll KIM</a>
+        <a class="tab <?=$view==='kim-favorites'?'active':''?>" href="?view=kim-favorites">📇 KIM-Favoriten</a>
+        <a class="tab <?=$view==='kim-templates'?'active':''?>" href="?view=kim-templates">📝 KIM-Textvorlagen</a>
+      <?php endif; ?>
     </div>
 
     <?php foreach ($flash['ok'] as $m): ?><div class="flash ok"><?=h($m)?></div><?php endforeach; ?>
     <?php foreach ($flash['err'] as $m): ?><div class="flash err"><?=h($m)?></div><?php endforeach; ?>
 
+    <?php if ($faxEnabled): ?>
     <div class="subtle">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
         <div>
-          <div style="font-weight:900;">Aktive Jobs</div>
+          <div style="font-weight:900;">Aktive Faxaufträge</div>
           <div class="mut" style="font-size:13px;">Queue & Processing (letzte <?=h((string)$MAX_ACTIVE_JOBS)?>)</div>
         </div>
         <span class="chip warn">live</span>
@@ -1769,11 +1919,105 @@ foreach ($contacts as $c) {
     <div class="mut" style="font-size:13px; margin-top:12px;">
       <b>Hinweis:</b> Fehler erneut senden: Tab <b><?=h(source_label('sendefehler'))?></b> öffnen und dort beauftragen.
     </div>
+    <?php endif; ?>
   </div>
 
   <!-- Main -->
   <div class="card">
-    <?php if ($view === 'phonebook'): ?>
+    <?php if (str_starts_with($view, 'kim-') && !$kimDb): ?>
+      <h2 class="section-title">KIM ist nicht verfügbar.</h2>
+    <?php elseif ($view === 'kim-favorites' || $view === 'kim-templates'): ?>
+      <?php
+        $favorite = $view === 'kim-favorites';
+        $entity = $favorite ? 'kim_favorite' : 'kim_template';
+        $rows = $kimDb->query($favorite
+          ? 'SELECT id,name AS label,address AS value FROM favorites ORDER BY name COLLATE NOCASE'
+          : 'SELECT id,subject AS label,body AS value FROM templates ORDER BY subject COLLATE NOCASE')->fetchAll();
+        $edit = null;
+        foreach ($rows as $row) {
+          if ((int)$row['id'] === (int)($_GET['edit'] ?? 0)) $edit = $row;
+        }
+      ?>
+      <h2 class="section-title"><?=$favorite ? 'KIM-Favoriten' : 'KIM-Textvorlagen'?></h2>
+      <div class="row">
+        <form method="post" class="stack subtle">
+          <input type="hidden" name="token" value="<?=$kimToken?>">
+          <input type="hidden" name="action" value="<?=$entity?>_save">
+          <input type="hidden" name="id" value="<?=(int)($edit['id'] ?? 0)?>">
+          <label for="kimLabel"><?=$favorite ? 'Name im Favoritenbuch' : 'Betreff'?></label>
+          <input id="kimLabel" name="label" type="text" required value="<?=h($edit['label'] ?? '')?>">
+          <?php if ($favorite): ?>
+            <label for="kimValue">KIM-Adresse</label>
+            <input id="kimValue" type="text" name="value" required value="<?=h($edit['value'] ?? '')?>">
+          <?php else: ?>
+            <label for="kimValue">Nachrichtentext</label>
+            <textarea id="kimValue" name="value" rows="9" required><?=h($edit['value'] ?? '')?></textarea>
+          <?php endif; ?>
+          <div class="checkline">
+            <button type="submit" class="btn primary">Speichern</button>
+            <a class="btn ghost" href="?view=<?=h($view)?>">Neu</a>
+          </div>
+        </form>
+        <div>
+          <?php foreach ($rows as $row): ?>
+            <div class="subtle kim-entry">
+              <strong><?=h($row['label'])?></strong>
+              <div class="mut"><?=nl2br(h($row['value']))?></div>
+              <form class="checkline" method="post" onsubmit="return confirm('Eintrag für die ganze Praxis löschen?')">
+                <input type="hidden" name="token" value="<?=$kimToken?>">
+                <input type="hidden" name="action" value="<?=$entity?>_delete">
+                <input type="hidden" name="id" value="<?=$row['id']?>">
+                <a class="btn ghost small" href="?view=<?=$view?>&amp;edit=<?=$row['id']?>">Bearbeiten</a>
+                <button type="submit" class="btn ghost small">Löschen</button>
+              </form>
+            </div>
+          <?php endforeach; ?>
+        </div>
+      </div>
+    <?php elseif ($view === 'kim-log' || $view === 'kim-errors'): ?>
+      <?php
+        $errorsOnly = $view === 'kim-errors';
+        $page = max(0, (int)($_GET['page'] ?? 0));
+        $where = $errorsOnly ? "WHERE $kimOpen" : "";
+        $jobs = $kimDb->query("SELECT d.*, b.subject,b.files,b.sender,b.source FROM deliveries d
+                               JOIN batches b ON d.batch=b.id $where ORDER BY d.id DESC LIMIT 26 OFFSET " . ($page * 25))->fetchAll();
+        $labels = ['queued'=>'Wartet', 'sending'=>'Wird gesendet', 'accepted'=>'Vom KIM-Server angenommen',
+                   'failed'=>'Fehlgeschlagen', 'uncertain'=>'Annahme unklar'];
+      ?>
+      <h2 class="section-title"><?=$errorsOnly ? 'Sendefehler KIM' : 'Sendeprotokoll KIM'?></h2>
+      <?php if (!$jobs): ?><p class="mut">Keine Einträge.</p><?php endif; ?>
+      <?php foreach (array_slice($jobs, 0, 25) as $job): ?>
+        <div class="subtle kim-entry">
+          <div class="recipient-head">
+            <strong>#<?=$job['id']?> · <?=h($job['name'])?> <?=h($job['recipient'])?></strong>
+            <span class="chip <?=$job['state']==='accepted' ? 'ok' : ($job['finished'] ? 'fail' : 'warn')?>"><?=h($labels[$job['state']])?></span>
+          </div>
+          <p><?=h($job['subject'])?> · <?=h(implode(', ', array_column(json_decode($job['files'], true), 'name')))?></p>
+          <div class="mut"><?=h(format_unix_local_datetime((int)($job['finished'] ?? $job['created'])))?> ·
+            <?=h($job['sender'])?> · <?=h($job['source'])?> · <?=h($job['detail'])?>
+            <?php if ($job['retry_of']): ?> · Wiederholung von #<?=$job['retry_of']?><?php endif; ?>
+          </div>
+          <div class="checkline">
+            <?php if ($job['report']): ?>
+              <a class="btn ghost small" href="?download=kim-report&amp;id=<?=$job['id']?>" target="_blank" rel="noopener">PDF-Sendebericht</a>
+            <?php elseif ($job['finished']): ?><span class="mut">PDF-Bericht ausstehend</span><?php endif; ?>
+            <?php if ($errorsOnly): ?>
+              <form method="post" onsubmit="return confirm('Nachricht erneut an diesen Empfänger senden?')">
+                <input type="hidden" name="token" value="<?=$kimToken?>">
+                <input type="hidden" name="action" value="kim_retry">
+                <input type="hidden" name="id" value="<?=$job['id']?>">
+                <?php if ($job['state'] === 'uncertain'): ?>
+                  <label><input type="checkbox" name="confirm" required> Mögliche Doppelzustellung bewusst in Kauf nehmen</label>
+                <?php endif; ?>
+                <button type="submit" class="btn primary small">Erneut senden</button>
+              </form>
+            <?php endif; ?>
+          </div>
+        </div>
+      <?php endforeach; ?>
+      <?php if ($page > 0): ?><a class="btn ghost" href="?view=<?=$view?>&amp;page=<?=$page-1?>">Neuere</a><?php endif; ?>
+      <?php if (count($jobs)>25): ?><a class="btn ghost" href="?view=<?=$view?>&amp;page=<?=$page+1?>">Ältere</a><?php endif; ?>
+    <?php elseif ($view === 'phonebook'): ?>
       <?php $edit_id = (int)($_GET['edit'] ?? 0); $edit = $edit_id ? get_contact($pdo, $edit_id) : null; ?>
 
       <h2 class="section-title">📇 Telefonbuch</h2>
@@ -1934,7 +2178,7 @@ foreach ($contacts as $c) {
         $limit = $showAll ? 500 : $MAX_ARCHIVE_LIST;
       ?>
       <div style="display:flex; justify-content:space-between; align-items:end; gap:12px; flex-wrap:wrap;">
-        <h2 class="section-title" style="margin:0;">✅ Sendeprotokoll (letzte <?=$showAll ? $limit : $MAX_ARCHIVE_LIST?>)</h2>
+        <h2 class="section-title" style="margin:0;">✅ Sendeprotokoll Fax (letzte <?=$showAll ? $limit : $MAX_ARCHIVE_LIST?>)</h2>
         <div>
           <?php if (!$showAll): ?>
             <a class="btn ghost small" href="?view=sendelog&amp;all=1">alle anzeigen</a>
@@ -2030,7 +2274,7 @@ foreach ($contacts as $c) {
       </table>
 
     <?php elseif ($view === 'sendefehler-berichte'): ?>
-      <h2 class="section-title">⚠️ Sendefehler-Berichte</h2>
+      <h2 class="section-title">⚠️ Fehlerberichte Fax</h2>
 
       <div class="subtle" style="margin-bottom:10px;">
         <div style="font-weight:900;">Erneut senden?</div>
@@ -2132,8 +2376,9 @@ foreach ($contacts as $c) {
 
       <h2 class="section-title">📄 Quelle: <?=h($srcLabel)?></h2>
 
-      <form method="post" class="stack">
-        <input type="hidden" name="action" value="create_jobs">
+      <form method="post" class="stack <?=$kimSource ? 'kim-form' : ''?>">
+        <input type="hidden" name="action" value="<?=$kimSource ? 'kim_submit' : 'create_jobs'?>">
+        <?php if ($kimSource): ?><input type="hidden" name="token" value="<?=$kimToken?>"><?php endif; ?>
         <input type="hidden" name="src" value="<?=h($src)?>">
 
         <div class="subtle recipient-limits">
@@ -2143,38 +2388,62 @@ foreach ($contacts as $c) {
           </div>
 
           <div id="recipientsList" class="recipient-list">
-            <div class="recipient-block" data-recipient-index="0">
-              <div class="recipient-title-row">
-                <div class="recipient-title">Empfänger 1</div>
-                <button class="btn ghost small recipient-remove" type="button" data-role="remove-recipient" style="display:none;">Entfernen</button>
-              </div>
-
-              <label>Telefonbuch (optional)</label>
-              <select name="recipients[0][contact_id]" data-role="contact">
-                <option value="">— Kontakt wählen —</option>
-                <?php foreach ($contacts as $c): ?>
-                  <option value="<?=(int)$c['id']?>"><?=h($c['name'])?> · <?=h($c['number'])?></option>
-                <?php endforeach; ?>
-              </select>
-
-              <div class="recipient-row">
-                <div>
-                  <label>Empfängername</label>
-                  <input type="text" name="recipients[0][name]" data-role="name" placeholder="z.B. Radiologie XY">
-                </div>
-                <div>
-                  <label>Faxnummer</label>
-                  <input type="text" name="recipients[0][number]" data-role="number" placeholder="z.B. 02331...">
-                </div>
-              </div>
-
-              <label class="inline-check">
-                <input type="checkbox" name="recipients[0][save_to_phonebook]" value="1" data-role="save">
-                Im Telefonbuch speichern
-              </label>
+          <div class="recipient-block" data-recipient-index="0">
+            <div class="recipient-title-row">
+              <div class="recipient-title">Empfänger</div>
+              <button class="btn ghost small recipient-remove" type="button" data-role="remove-recipient">Entfernen</button>
             </div>
-          </div>
 
+            <?php if ($kimSource): ?>
+              <label>TI-Verzeichnis durchsuchen</label>
+              <div class="kim-search">
+                <input type="text" data-role="search" aria-label="Name oder KIM-Adresse" placeholder="Praxis, Person oder KIM-Adresse">
+                <button type="button" class="btn ghost" data-role="lookup">Suchen</button>
+              </div>
+              <div class="kim-results" aria-live="polite"></div>
+            <?php endif; ?>
+            <label><?=$kimSource ? 'KIM-Favoriten' : 'Telefonbuch (optional)'?></label>
+            <select name="recipients[0][contact_id]" data-role="contact">
+              <option value="">— Kontakt wählen —</option>
+              <?php foreach ($contacts as $c): ?>
+                <option value="<?=(int)$c['id']?>"><?=h($c['name'])?> · <?=h($c['number'])?></option>
+              <?php endforeach; ?>
+            </select>
+
+            <div class="recipient-row">
+              <div>
+                <label>Empfängername</label>
+                <input type="text" name="recipients[0][name]" data-role="name" placeholder="z.B. Radiologie XY">
+              </div>
+              <div>
+                <label><?=$kimSource ? 'KIM-Adresse' : 'Faxnummer'?></label>
+                <input type="text" name="recipients[0][number]" data-role="number" <?=$kimSource ? 'required' : ''?> placeholder="<?=$kimSource ? 'praxis@anbieter.kim.telematik' : 'z.B. 02331...'?>">
+              </div>
+            </div>
+
+            <label class="inline-check">
+              <input type="checkbox" value="1" name="recipients[0][save_to_phonebook]" data-role="save">
+              <?=$kimSource ? 'Unter diesem Namen in den KIM-Favoriten speichern' : 'Im Telefonbuch speichern'?>
+            </label>
+          </div>
+          </div>
+          <?php if ($kimSource): ?>
+            <label for="kimTemplate">Textvorlage</label>
+            <select id="kimTemplate">
+              <option value="">Eigene Nachricht</option>
+              <?php foreach ($templates as $template): ?>
+                <option value="<?=$template['id']?>"><?=h($template['subject'])?></option>
+              <?php endforeach; ?>
+            </select>
+            <label for="kimSubject">Betreff</label>
+            <input type="text" name="subject" id="kimSubject" required value="<?=h((string)($_POST['subject'] ?? ''))?>">
+            <label for="kimBody">Nachricht</label>
+            <textarea name="body" id="kimBody" rows="5"><?=h((string)($_POST['body'] ?? ''))?></textarea>
+            <div class="recipient-head">
+              <span class="mut">Jeder Empfänger erhält eine eigene Nachricht mit allen ausgewählten PDFs.</span>
+              <button class="btn primary" type="submit">KIM senden</button>
+            </div>
+          <?php else: ?>
           <div class="actionrow">
             <div class="optstack">
               <label>
@@ -2197,40 +2466,8 @@ foreach ($contacts as $c) {
           <div class="mut" style="font-size:13px; margin-top:10px;">
             Kontakt auswählen → Felder werden übernommen (du kannst danach ändern).
           </div>
+          <?php endif; ?>
         </div>
-
-        <template id="recipientTemplate">
-          <div class="recipient-block" data-recipient-index="">
-            <div class="recipient-title-row">
-              <div class="recipient-title">Empfänger</div>
-              <button class="btn ghost small recipient-remove" type="button" data-role="remove-recipient">Entfernen</button>
-            </div>
-
-            <label>Telefonbuch (optional)</label>
-            <select data-role="contact">
-              <option value="">— Kontakt wählen —</option>
-              <?php foreach ($contacts as $c): ?>
-                <option value="<?=(int)$c['id']?>"><?=h($c['name'])?> · <?=h($c['number'])?></option>
-              <?php endforeach; ?>
-            </select>
-
-            <div class="recipient-row">
-              <div>
-                <label>Empfängername</label>
-                <input type="text" data-role="name" placeholder="z.B. Radiologie XY">
-              </div>
-              <div>
-                <label>Faxnummer</label>
-                <input type="text" data-role="number" placeholder="z.B. 02331...">
-              </div>
-            </div>
-
-            <label class="inline-check">
-              <input type="checkbox" value="1" data-role="save">
-              Im Telefonbuch speichern
-            </label>
-          </div>
-        </template>
 
         <div class="subtle">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
@@ -2242,7 +2479,7 @@ foreach ($contacts as $c) {
               <button type="button" class="btn ghost small" onclick="selectAll(true)">✅ Alle</button>
               <button type="button" class="btn ghost small" onclick="selectAll(false)">🧹 Keine</button>
               <button type="submit" class="btn danger small" formaction="" onclick="return confirm('Ausgewählte PDFs wirklich löschen?');"
-                      name="action" value="delete_source_files">🗑️ löschen</button>
+                      formnovalidate name="action" value="delete_source_files">🗑️ löschen</button>
             </div>
           </div>
 
@@ -2270,13 +2507,71 @@ foreach ($contacts as $c) {
             </tbody>
           </table>
         </div>
+        <?php if ($kimSource): ?><input type="hidden" name="selection_complete" value="1"><?php endif; ?>
       </form>
 
       <script>
-        const CONTACTS = <?=json_encode($contactMap, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)?>;
+        const CONTACTS = <?=json_encode($contactMap, JSON_HEX_TAG)?>;
         const recipientList = document.getElementById('recipientsList');
-        const recipientTemplate = document.getElementById('recipientTemplate');
+        const recipientTemplate = recipientList.querySelector('.recipient-block').cloneNode(true);
         const addRecipientBtn = document.getElementById('addRecipientBtn');
+
+        <?php if ($kimSource): ?>
+        recipientList.closest('form').addEventListener('submit', event => {
+          if (event.submitter?.value === 'delete_source_files') return;
+          if (!event.target.querySelector('.filebox:checked')) {
+            event.preventDefault();
+            alert('Bitte mindestens eine PDF-Datei auswählen.');
+          }
+        });
+        const templates = <?=json_encode(array_column($templates, null, 'id'), JSON_HEX_TAG)?>;
+        document.getElementById('kimTemplate').addEventListener('change', event => {
+          const selected = templates[event.target.value];
+          document.getElementById('kimSubject').value = selected?.subject || '';
+          document.getElementById('kimBody').value = selected?.body || '';
+        });
+
+        recipientList.addEventListener('keydown', event => {
+          if (event.key === 'Enter' && event.target.matches('[data-role="search"]')) {
+            event.preventDefault();
+            event.target.closest('.kim-search').querySelector('button').click();
+          }
+        });
+        recipientList.addEventListener('click', async event => {
+          const button = event.target.closest('[data-role="lookup"]');
+          if (!button) return;
+          const block = button.closest('.recipient-block');
+          const list = block.querySelector('.kim-results');
+          const query = block.querySelector('[data-role="search"]').value;
+          button.disabled = true;
+          list.textContent = 'Suche läuft …';
+          try {
+            const response = await fetch(location.pathname, {
+              method: 'POST',
+              body: new URLSearchParams({action:'kim_search', token:'<?=$kimToken?>', query})
+            });
+            const data = await response.json();
+            list.textContent = data.error || (data.result.length ? '' : 'Keine Treffer.');
+            for (const hit of data.result || []) {
+              const pick = document.createElement('button');
+              pick.type = 'button';
+              pick.className = 'btn ghost small';
+              pick.textContent = [hit.name, hit.place, hit.address].filter(Boolean).join(' · ');
+              pick.addEventListener('click', () => {
+                block.querySelector('[data-role="contact"]').value = '';
+                block.querySelector('[data-role="name"]').value = hit.name;
+                block.querySelector('[data-role="number"]').value = hit.address;
+                list.replaceChildren();
+              });
+              list.appendChild(pick);
+            }
+          } catch {
+            list.textContent = 'Verzeichnissuche fehlgeschlagen. Bitte erneut versuchen.';
+          } finally {
+            button.disabled = false;
+          }
+        });
+        <?php endif; ?>
 
         function recipientBlocks() {
           return Array.from(recipientList.querySelectorAll('.recipient-block'));
@@ -2321,9 +2616,8 @@ foreach ($contacts as $c) {
 
         if (addRecipientBtn && recipientTemplate && recipientList) {
           addRecipientBtn.addEventListener('click', () => {
-            const frag = recipientTemplate.content.cloneNode(true);
-            const block = frag.querySelector('.recipient-block');
-            recipientList.appendChild(frag);
+            const block = recipientTemplate.cloneNode(true);
+            recipientList.appendChild(block);
             if (block) {
               setRecipientIndex(block, recipientBlocks().length - 1);
               const contact = block.querySelector('[data-role="contact"]');
@@ -2698,6 +2992,11 @@ foreach ($contacts as $c) {
         if (kpiQueue && typeof j.queue_count === 'number') kpiQueue.textContent = String(j.queue_count);
         if (kpiProc  && typeof j.processing_count === 'number') kpiProc.textContent = String(j.processing_count);
 
+        const kimFailTab = document.getElementById('kimFailTab');
+        if (kimFailTab) {
+          kimFailTab.classList.toggle('pulse-danger', j.kim_errors > 0);
+          kimFailTab.querySelector('span').textContent = j.kim_errors;
+        }
         if (failTab && typeof j.fail_count === 'number') {
           failTab.title = 'Fehlerberichte (' + j.fail_count + ')';
           if (j.fail_count > 0) failTab.classList.add('pulse-danger');

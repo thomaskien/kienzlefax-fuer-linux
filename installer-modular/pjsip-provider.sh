@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # IMMER verwenden wenn der ausgewaehlte Fax-Provider als PJSIP-Trunk eingerichtet oder aktualisiert wird.
+# KFX_TELEKOM_PROFILE=1
 # KFX_PROVIDER_PROFILES=fonial-voip2gsm-v1
 set -euo pipefail
 
@@ -56,6 +57,7 @@ wait_for_asterisk_cli() {
 restart_provider_asterisk() {
   echo "[WARN] Asterisk-Neustart: $1. Aktive Telefonate und Faxe werden getrennt."
   if command -v systemctl >/dev/null 2>&1; then
+    if declare -F kfx_check_idle >/dev/null; then kfx_check_idle; fi
     systemctl restart asterisk
   else
     service asterisk restart
@@ -272,19 +274,32 @@ AUTH_NAME="${KFX_PJSIP_AUTH:-kfx-provider-auth}"
 AOR_NAME="${KFX_PJSIP_AOR:-kfx-provider-aor}"
 ENDPOINT_NAME="${KFX_PJSIP_ENDPOINT:-kfx-provider-endpoint}"
 IDENTIFY_NAME="${KFX_PJSIP_IDENTIFY:-kfx-provider-identify}"
-CONTACT_USER="$PJSIP_USER"
+SIP_ID="$PJSIP_USER"
+if [[ "$KFX_PROVIDER" == telekom ]]; then
+  number="${KFX_SIP_NUMBER:-}"
+  case "$number" in
+    0049*) number="${number#00}" ;;
+    0*) number="49${number#0}" ;;
+  esac
+  [[ "$number" =~ ^49[1-9][0-9]+$ ]] || { echo "Telekom-Rufnummer ungültig." >&2; exit 1; }
+  SIP_ID="+$number"
+fi
+CONTACT_USER="$SIP_ID"
 LINE_CONFIG=""
-if [[ "$KFX_PROVIDER" == "voip2gsm" || "$KFX_PROVIDER" == "fonial" ]]; then
+if [[ "$KFX_PROVIDER" == telekom ]]; then
+  LINE_CONFIG="$(printf 'line=yes\nendpoint=%s' "$ENDPOINT_NAME")"
+elif [[ "$KFX_PROVIDER" == "voip2gsm" || "$KFX_PROVIDER" == "fonial" ]]; then
   CONTACT_USER="${KFX_FAX_DID:-${KFX_SIP_NUMBER:-$PJSIP_USER}}"
   LINE_CONFIG="$(printf 'line=yes\nendpoint=%s' "$ENDPOINT_NAME")"
 fi
 
 PJSIP_CLIENT_URI="${PJSIP_CLIENT_URI:-${KFX_PJSIP_CLIENT_URI:-}}"
 if [ -z "$PJSIP_CLIENT_URI" ]; then
-  PJSIP_CLIENT_URI="sip:${PJSIP_USER}@${PROVIDER_DOMAIN}"
+  PJSIP_CLIENT_URI="sip:${SIP_ID}@${PROVIDER_DOMAIN}"
 fi
 
-if [ -z "${PJSIP_USER}" ] || [ -z "${PJSIP_PASS}" ] || [ -z "${PROVIDER_DOMAIN}" ]; then
+if [[ -z "$PJSIP_USER" || -z "$PROVIDER_DOMAIN" ||
+      ( -z "$PJSIP_PASS" && ( "$KFX_PROVIDER" != telekom || "$PJSIP_USER" != anonymous@t-online.de ) ) ]]; then
   echo "ERROR: SIP-User, SIP-Passwort oder Provider-Domain fehlen." >&2
   exit 1
 fi
@@ -304,7 +319,17 @@ ast_cfg_value() {
   printf '%s' "$s"
 }
 
-PJSIP_PASS_CFG="$(ast_cfg_value "$PJSIP_PASS")"
+AUTH_TYPE=userpass
+CREDENTIAL="password=$(ast_cfg_value "$PJSIP_PASS")"
+REALM=""
+if [[ "$KFX_PROVIDER" == telekom ]]; then
+  REALM="realm=tel.t-online.de"
+  if [[ -z "$PJSIP_PASS" ]]; then
+    # Asterisk erwartet bei userpass ein Passwort. HA1 bildet das leere Passwort ab.
+    AUTH_TYPE=md5
+    CREDENTIAL="md5_cred=$(printf '%s:tel.t-online.de:' "$PJSIP_USER" | md5sum | cut -d' ' -f1)"
+  fi
+fi
 
 pjsip_section_setting_equals() {
   local file="$1" section="$2" key="$3" expected="$4"
@@ -443,9 +468,10 @@ ${OUTBOUND_PROXY_LINE}
 
 [${AUTH_NAME}]
 type=auth
-auth_type=userpass
+auth_type=${AUTH_TYPE}
 username=$(ast_cfg_value "$PJSIP_USER")
-password=${PJSIP_PASS_CFG}
+${REALM}
+${CREDENTIAL}
 
 [${AOR_NAME}]
 type=aor
@@ -468,7 +494,7 @@ force_rport=yes
 t38_udptl=no
 ;t38_udptl_ec=no
 t38_udptl_nat=no
-from_user=$(ast_cfg_value "${KFX_PJSIP_FROM_USER:-$PJSIP_USER}")
+from_user=$(ast_cfg_value "${KFX_PJSIP_FROM_USER:-$SIP_ID}")
 from_domain=${PROVIDER_DOMAIN}
 send_pai=yes
 send_rpid=yes
@@ -485,6 +511,9 @@ ${IDENTIFY_BLOCK}
 EOF
 
 printf '\n#tryinclude "/etc/asterisk/pjsip-kfx-telefonie.conf"\n' >>"$PJSIP"
+if [[ "${KFX_KEEP_PHONE:-n}" == y && -s /etc/asterisk/pjsip-kienzlefon.conf ]]; then
+  printf '\n#tryinclude "/etc/asterisk/pjsip-kienzlefon.conf"\n' >>"$PJSIP"
+fi
 
 chmod 0640 "$PJSIP" || true
 chown root:asterisk "$PJSIP" 2>/dev/null || true

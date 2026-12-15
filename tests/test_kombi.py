@@ -17,7 +17,7 @@ PACK = Path("scripts/pack.sh")
 
 # Debian-Zielpfade für den isolierten Lauf in eine Wegwerfkopie umleiten.
 HOST_PATHS = ("/etc/", "/usr/local/", "/usr/share/", "/usr/src/", "/var/lib/", "/var/www/",
-              "/var/spool/", "/srv/")
+              "/var/spool/", "/srv/", "/var/log/", "/usr/lib/cups/")
 PHONE_ANSWERS = [
     "", "", "", "", "1",           # Kanalgrenzen, ein Empfangstelefon
     "n",                           # nur internes Netz
@@ -87,6 +87,10 @@ class KombiTests(unittest.TestCase):
         return result.stdout
 
     def pack(self):
+        if os.environ.get("KFX_TEST_SOURCE_ONLY"):
+            # Für Installerprüfungen vor der Freigabe eines Paketbaus.
+            shutil.copytree(self.work, self.package)
+            return
         self.shell(self.work / PACK, "--output", self.archive)
         self.unpack(self.archive)
 
@@ -102,6 +106,7 @@ class KombiTests(unittest.TestCase):
         for name in expected:
             self.assertEqual((self.package / name).read_bytes(), (self.work / name).read_bytes())
 
+    @unittest.skipIf(os.environ.get("KFX_TEST_SOURCE_ONLY"), "Archivbau nicht angefordert")
     def test_archive_and_missing_required_file(self):
         for name in (".env", "install.log", "installer-modular/test-output.sh", "sources.json"):
             write(self.work / name, "lokale Testdaten\n")
@@ -123,15 +128,17 @@ class KombiTests(unittest.TestCase):
         (self.work / "linked").symlink_to(external, target_is_directory=True)
         with (self.work / MANIFEST).open("a") as f:
             f.write("linked/local.sh\n")
-        self.assertIn(str(self.work / "linked"), self.shell(self.work / PACK, "--output", self.archive, success=False))
+        args = ["--pruefen"] if os.environ.get("KFX_TEST_SOURCE_ONLY") else ["--output", self.archive]
+        self.assertIn(str(self.work / "linked"), self.shell(self.work / PACK, *args, success=False))
         self.assertFalse(self.archive.exists())
 
     def test_pack_rejects_mismatched_web_footer(self):
         web = self.work / "kienzlefax.php"
         web.write_text(re.sub(r"^\$APP_VERSION = .*?;$", "$APP_VERSION = '1.4.6';",
                               web.read_text(), count=1, flags=re.M))
-        message = self.shell(self.work / PACK, "--output", self.archive, success=False)
-        self.assertIn("dieselbe Releaseversion", message)
+        args = ["--pruefen"] if os.environ.get("KFX_TEST_SOURCE_ONLY") else ["--output", self.archive]
+        message = self.shell(self.work / PACK, *args, success=False)
+        self.assertRegex(message, "dieselbe Releaseversion|verschiedene Versionen")
         self.assertFalse(self.archive.exists())
 
     def test_cups_firewall_access_preserves_admin_and_method_rules(self):
@@ -212,12 +219,30 @@ class KombiTests(unittest.TestCase):
                 self.assertEqual(body.count("\nrequire_root\n"), 1)
                 body = body.replace("\nrequire_root\n", "\n:\n")
             script.write_text(body)
+        helper = self.package / MOD / "modulschnittstelle.py"
+        helper.write_text(helper.read_text()
+                          .replace('ROOT = Path("/")', f'ROOT = Path("{self.host}")')
+                          .replace('os.geteuid() == 0', 'True')
+                          .replace('.st_uid == 0', '.st_uid == os.getuid()')
+                          .replace('sys.platform.startswith("linux")', 'True'))
         shutil.copyfile(self.package / MAIN, self.standalone)
+        shutil.copyfile(helper, self.cwd / helper.name)
+        write(self.host / "etc/debian_version", "13")
         startup = self.tmp / "bash-env"
         write(startup, '''
 case "${0##*/}" in
   [0-9][0-9]-*.sh)
     echo "${0##*/}" >>"$TEST_TRACE"
+    case "${0##*/}" in
+      90-worker-unit.sh)
+        mkdir -p "$TEST_HOST/usr/local/bin"
+        echo test >"$TEST_HOST/usr/local/bin/kienzlefax-worker.py" ;;
+      55-kim.sh)
+        mkdir -p "$TEST_HOST/usr/local/bin" "$TEST_HOST/etc/kienzlekim"
+        echo test >"$TEST_HOST/usr/local/bin/kienzlekim.py"
+        echo '{}' >"$TEST_HOST/etc/kienzlekim/smtp.json"
+        echo '{}' >"$TEST_HOST/etc/kienzlekim/directory.json" ;;
+    esac
     case "${0##*/}" in
       00-base.sh|40-web-ssl.sh) ;;
       10-packages.sh|60-asterisk-build.sh) [ "${TEST_BUILD:-}" = y ] || exit 0 ;;
@@ -228,6 +253,7 @@ esac
         self.env["BASH_ENV"] = str(startup)
         for name in ("systemctl", "chown", "hostnamectl", "a2enmod", "a2ensite"):
             self.stub(name, "exit 0")
+        self.stub("systemctl", 'if [ "$1" = is-active ]; then echo active; fi')
         for name in ("logname", "getent"):
             self.stub(name, "exit 1")
         self.stub("ip", '''case "$*" in
@@ -247,6 +273,7 @@ esac
               echo "Refresh Interval: 300 seconds"
               echo "Number of entries: $(cat "$TEST_HOST/dns-entries")" ;;
           "core show channels count") echo "${TEST_CHANNELS:-0} active channels" ;;
+          "dialplan show fax-out") echo "Context fax-out" ;;
           "core show settings") echo "Data directory: $TEST_HOST/var/lib/asterisk" ;;
           "queue show praxis")
               if [ -f "$TEST_HOST/queue-unavailable" ]; then echo "No such queue"
@@ -259,6 +286,8 @@ esac
         for path in ("etc/hosts", "etc/ssl/kienzlefax/kienzlefax.crt", "etc/ssl/kienzlefax/kienzlefax.key",
                      "var/www/html/kienzlefax.php", "var/www/html/faxton.mp3"):
             write(self.host / path, "ALT\n")
+        self.old_web = (self.work / "kienzlefax.php").read_text() + "\n<!-- Bestand -->\n"
+        write(self.web / "kienzlefax.php", self.old_web)
         (self.host / "etc/apache2/sites-available").mkdir(parents=True)
         (self.host / "etc/asterisk").mkdir(parents=True)
         for script in (self.package / MOD).glob("*.sh"):
@@ -319,11 +348,155 @@ case "$0" in
 esac
 ''')
 
+    def prepare_kim(self):
+        self.prepare_local_menu()
+        # Nur die Zertifikatsabfrage ersetzen. Die übrigen Python-Generatoren laufen echt.
+        self.stub("python3", f'''if [ "$2" = smtp.invalid ] || [ "$2" = ldap.invalid ]; then
+            cat >/dev/null
+            if [ "$2" = smtp.invalid ]; then echo {"a"*64}; else echo {"b"*64}; fi
+        else
+            exec "{sys.executable}" "$@"
+        fi''')
+        startup = Path(self.env["BASH_ENV"])
+        startup.write_text(startup.read_text().replace("00-base.sh|40-web-ssl.sh)",
+                                                      "00-base.sh|20-dirs-acl.sh|40-web-ssl.sh)"))
+        return ["2", "2", "absender@example.invalid", "smtp.invalid", "", "user#host:465#M1#CS2#A1#S1",
+                'test$&|;"\\', 'test$&|;"\\', "ldap.invalid", "", "y", "y"]
+
+    def test_kim_only_and_update(self):
+        import json
+        kim = self.prepare_kim()
+        # Auch die Drucker-, Freigabe- und Dienstkonfiguration im Testbaum erzeugen.
+        startup = Path(self.env["BASH_ENV"])
+        startup.write_text(startup.read_text().replace("40-web-ssl.sh) ;;",
+            "40-web-ssl.sh|50-cups-samba.sh|55-kim.sh|80-samba-access-check.sh) ;;"))
+        for folder in ("usr/lib/cups/backend", "var/log", "etc/samba", "usr/local/bin"):
+            (self.host / folder).mkdir(parents=True, exist_ok=True)
+        write(self.host / "etc/cups/cupsd.conf", "<Location />\n  Allow @LOCAL\n</Location>\n")
+        for name in ("cupsctl", "lpinfo", "lpadmin", "cupsenable", "cupsaccept",
+                     "testparm", "cupsd", "smbclient"):
+            self.stub(name, 'echo "${0##*/} $*" >>"$TEST_TRACE"')
+        self.stub("lpstat", 'echo "device for kim3: kienzlefaxpdf:/kim3"; echo "device for kim4: usb://test"')
+        self.stub("useradd", 'exit 0')
+        self.stub("runuser", f'shift 6; exec "{sys.executable}" "$@"')
+        installer = self.package / MAIN
+        installer.write_text(installer.read_text()
+            .replace(" -o kienzlekim -g www-data ", " ")
+            .replace("0, grp.getgrnam(group).gr_gid", "os.getuid(), os.getgid()"))
+        service = self.package / MOD / "kienzlekim.py"
+        service.write_text(service.read_text().replace('"/var/lib/', f'"{self.host}/var/lib/'))
+        result = self.shell(self.package / "kienzlefax-installer.sh", answers=["3", *kim, "kim-test"])
+        self.assertNotIn(kim[6], result)
+        self.assertEqual(self.envfile.stat().st_mode & 0o777, 0o600)
+        self.assertIn("KFX_FAX_ENABLED=n", self.envfile.read_text())
+        self.assertIn("KFX_PHONE_QUEUE_ENABLED=n", self.envfile.read_text())
+        self.assertIn("KFX_KIM_ENABLED=y", self.envfile.read_text())
+        trace = self.trace.read_text()
+        self.assertNotIn("asterisk", trace)
+        self.assertNotIn("libspandsp", trace)
+        for module in ("40-web-ssl.sh", "50-cups-samba.sh", "55-kim.sh", "80-samba-access-check.sh"):
+            self.assertIn(module, trace)
+        backend = self.shell(self.host / "usr/lib/cups/backend/kienzlefaxpdf")
+        samba = (self.host / "etc/samba/smb.conf").read_text()
+        for index in (1, 2):
+            self.assertIn(f"lpadmin -p kim{index} -E -v kienzlefaxpdf:/kim{index}", trace)
+            self.assertIn(f"kienzlefaxpdf:/kim{index}", backend)
+            self.assertIn(f"[pdf-zu-kim{index}]", samba)
+            self.assertIn(f"smbclient //localhost/pdf-zu-kim{index} -N -c ls", trace)
+        self.assertIn("lpadmin -x kim3", trace)
+        self.assertNotIn("lpadmin -x kim4", trace)
+        self.assertNotIn("kienzlefaxpdf:/fax", backend)
+        self.assertNotIn("[fax-eingang]", samba)
+        settings = self.host / "etc/kienzlekim"
+        self.assertEqual(json.loads((settings / "smtp.json").read_text())["password"], kim[6])
+        self.assertNotIn("password", json.loads((settings / "directory.json").read_text()))
+        self.assertEqual((settings / "smtp.json").stat().st_mode & 0o777, 0o640)
+        self.assertEqual((self.host / "var/lib/kienzlekim/kim.sqlite").stat().st_mode & 0o777, 0o660)
+        base = self.host / "srv/kienzlefax"
+        sources = json.loads((base / "config/sources.json").read_text())
+        self.assertEqual(sources["default_source"], "kim1")
+        self.assertEqual([row["id"] for row in sources["sources"]],
+                         ["kim1", "kim2", "pdf-zu-kim1", "pdf-zu-kim2"])
+        self.assertFalse((base / "queue").exists())
+        self.assertTrue(all(Path(item["path"]).is_dir() for item in sources["sources"]))
+        before = self.envfile.read_text()
+        result = self.shell(self.package / MAIN, "--rollenplan", "kim", answers=["n"])
+        self.assertNotIn("Zertifikat SHA-256", result)
+        self.assertIn('KFX_KIM_SMTP_PIN="' + "a" * 64 + '"', self.envfile.read_text())
+        self.assertEqual(self.shell("-c", 'source "$1"; printf "%s" "$KFX_KIM_SMTP_PASSWORD"',
+                                    "_", self.envfile), kim[6])
+        self.envfile.write_text(before.replace("b"*64, "c"*64))
+        changed = self.envfile.read_bytes()
+        denied = self.shell(self.package / MAIN, answers=["", "n", "n"], success=False)
+        self.assertIn("LDAPS-Zertifikat abgelehnt", denied)
+        self.assertEqual(changed, self.envfile.read_bytes())
+
+    def test_fax_kim_with_and_without_fon(self):
+        kim = self.prepare_kim()
+        self.shell(self.package / MAIN, "--rollenplan", "fax-kim-fon", answers=[
+            "n", *kim, *FAX_ANSWERS, *PHONE_ANSWERS, "n", "y", "n", ""])
+        etc = self.host / "etc/asterisk"
+        self.assertIn("[praxis]", (etc / "queues-kfx.conf").read_text())
+        self.assertIn("[fax-out]", (etc / "extensions.conf").read_text())
+        self.assertIn("55-kim.sh", self.trace.read_text())
+        self.assertIn("90-worker-unit.sh", self.trace.read_text())
+        self.shell(self.package / MAIN, "--rollenplan", "fax-kim", answers=["n", "n", "n", "n", "j"])
+        self.assertNotIn("[praxis]", (etc / "queues-kfx.conf").read_text())
+        self.assertIn("[fax-out]", (etc / "extensions.conf").read_text())
+        self.assertIn("KFX_KIM_ENABLED=y", self.envfile.read_text())
+
+    def test_kim_fon_and_telekom(self):
+        kim = self.prepare_kim()
+        answers = ["n", *kim, "queue-test", "", "", "", "", "", "", "", "1", "n",
+                   "telekom", "+49305550101", "", "", "", "", "", "n", "n", "n", "y", ""]
+        self.shell(self.package / MAIN, "--rollenplan", "kim-fon", answers=answers)
+        trace = self.trace.read_text()
+        self.assertIn("make install", trace)
+        self.assertIn("55-kim.sh", trace)
+        self.assertNotIn("90-worker-unit.sh", trace)
+        etc = self.host / "etc/asterisk"
+        self.assertIn("[praxis]", (etc / "queues-kfx.conf").read_text())
+        self.assertNotIn("[fax-out]", (etc / "extensions.conf").read_text())
+        phone = (etc / "pjsip-kfx-telefonie.conf").read_text()
+        for value in ("username=anonymous@t-online.de", "client_uri=sip:+49305550101@tel.t-online.de",
+                      "realm=tel.t-online.de", "md5_cred=", "from_user=+49305550101", "line=yes"):
+            self.assertIn(value, phone)
+        self.assertNotIn("anonymous@t-online.de@", phone)
+
+    def test_telekom_fax_and_retrofit_kim(self):
+        import json
+        kim = self.prepare_kim()
+        fax = ["fax-test", "2", "", "0049305550101", "ALIAS@EXAMPLE.INVALID", "test", "test",
+               *FAX_ANSWERS[7:]]
+        fax[12] = "0305550101"
+        self.shell(self.package / MAIN, answers=["1", *fax, "n", "", "", "", "", "n", "y", "n", ""])
+        config = self.host / "etc/asterisk/pjsip.conf"
+        self.assertIn("exten => 49305550101,1,Goto(fax-in,0305550101,1)",
+                      (config.parent / "extensions.conf").read_text())
+        before = config.read_text()
+        for value in ("username=alias@example.invalid", "contact_user=+49305550101", "password=test",
+                      "client_uri=sip:+49305550101@tel.t-online.de", "server_uri=sip:tel.t-online.de"):
+            self.assertIn(value, before)
+        self.envfile.write_text("\n".join(line for line in self.envfile.read_text().splitlines()
+                                         if not line.startswith(("KFX_KIM_", "KFX_FAX_ENABLED="))) + "\n")
+        book = self.host / "srv/kienzlefax/phonebook.sqlite"
+        book.write_bytes(b"test history")
+        kim[1] = "1"
+        self.shell(self.package / MAIN, answers=["4", "n", *kim, "n", "y", "n"])
+        self.assertEqual(before, config.read_text())
+        self.assertEqual(book.read_bytes(), b"test history")
+        sources = json.loads((book.parent / "config/sources.json").read_text())["sources"]
+        self.assertEqual({row["id"] for row in sources},
+                         {"fax1", "pdf-zu-fax", "sendefehler", "kim1", "kim2", "pdf-zu-kim"})
+
     def test_local_menu_full_install(self):
         self.prepare_local_menu()
         self.stub("systemctl", '''case "$*" in
-          "is-active kienzlefax-worker") echo activating; exit 3 ;;
-          "stop kienzlefax-worker") echo "worker gestoppt" >>"$TEST_TRACE" ;;
+          "is-active kienzlefax-worker")
+            if [ ! -f "$TEST_HOST/stopped" ]; then echo activating; exit 3; fi
+            echo active ;;
+          "is-active "*) echo active ;;
+          "stop kienzlefax-worker") touch "$TEST_HOST/stopped"; echo "worker gestoppt" >>"$TEST_TRACE" ;;
         esac
         exit 0''')
         write(self.host / "dns-entries", "4\n")
@@ -337,7 +510,7 @@ esac
         ])
         self.assertIn("1  Vollständiges Kienzlefax", output)
         self.assertIn("2  Nur Telefoniewarteschlange", output)
-        self.assertEqual(output.count("Bitte 1 oder 2 wählen."), 2)
+        self.assertEqual(output.count("Bitte 1 bis 5 wählen."), 2)
         settings = self.envfile.read_text()
         self.assertIn("KFX_QUEUE_ONLY=n", settings.splitlines())
         self.assertIn("KFX_PHONE_QUEUE_ENABLED=n", settings)
@@ -389,7 +562,7 @@ esac
         self.assertIn("enable=yes", (etc / "dnsmgr.conf").read_text().splitlines())
         self.assertIn("[praxis]", (etc / "queues-kfx.conf").read_text())
         self.assertNotIn("[fax-out]", (etc / "extensions.conf").read_text())
-        self.assertEqual((self.web / "kienzlefax.php").read_text(), "ALT\n")
+        self.assertEqual((self.web / "kienzlefax.php").read_text(), self.old_web)
         # Bei einer Wiederholung mit gespeicherten Optionen Queue-only übernehmen.
         self.shell(self.package / MAIN, answers=["", "n", "n", "n", "y"])
         self.assertIn("KFX_QUEUE_ONLY=y", self.envfile.read_text())
@@ -444,6 +617,8 @@ esac
                 fax[2] = "192.0.2.44"
             answers += [*fax, *(PHONE_ANSWERS if phone else [""] * 4),
                         "n", "y", "n", ""]
+        if role in ("fax", "fon"):
+            answers.append("j")  # Wechsel von der jeweils anderen Betriebsart bestätigen
         output = self.run_role(role, answers)
         settings = self.envfile.read_text().splitlines()
         self.assertIn("KFX_QUEUE_ONLY=" + ("y" if queue_only else "n"), settings)
@@ -457,7 +632,7 @@ esac
             before = self.envfile.read_text()
             self.shell(self.package / MAIN, "--rollenplan", "fax", answers=["n"], success=False)
             self.assertEqual(self.envfile.read_text(), before)
-            self.run_role("fax", ["n", "n", "n", "n"])
+            self.run_role("fax", ["n", "n", "n", "n", "j"])
             settings = self.envfile.read_text()
             self.assertIn("KFX_PHONE_QUEUE_ENABLED=n", settings.splitlines())
             self.assertNotIn("[praxis]", (etc / "queues-kfx.conf").read_text())
@@ -492,8 +667,10 @@ esac
         fi''')
         repeat = ["n", "n", "n", "n"]
         self.env["TEST_CHANNELS"] = "1"
-        # Der nötige Neustart initialisiert den Transport auch während eines
-        # Gesprächs. Beim nächsten Update ist der DNS-Manager bereits bereit.
+        result = self.shell(self.package / MAIN, "--rollenplan", "fon", answers=repeat, success=False)
+        self.assertIn("belegte Kanäle", result)
+        self.assertFalse((self.host / "dns-restarts").exists())
+        self.env["TEST_CHANNELS"] = "0"
         self.run_role("fon", repeat)
         self.run_role("fon", repeat)
         self.assertEqual((self.host / "dns-restarts").read_text().splitlines(), ["restart"])
@@ -519,14 +696,17 @@ esac
     def test_public_bootstrap_and_standalone_full_install(self):
         self.pack()
         self.prepare_host()
-        # Offline-Antworten ausschließlich für die beiden erwarteten Abrufe
+        # Offline-Antworten ausschließlich für die erwarteten Abrufe
         # des Einzelinstallers. Jeder andere Abruf schlägt fehl.
         self.env["TEST_MAIN"] = str(self.package / MAIN)
+        (self.cwd / "modulschnittstelle.py").unlink()
         self.stub("wget", '''
 if [ "$1" = "https://raw.githubusercontent.com/thomaskien/kienzlefax-fuer-linux/main/installer-modular/kienzlefax-install-modular.sh" ] &&
    [ "$2" = "-O" ]; then exec cp "$TEST_MAIN" "$3"; fi
 echo "$*" >>"$TEST_BLOCKED"; exit 90''')
         self.stub("curl", '''
+if [ "$2" = "https://raw.githubusercontent.com/thomaskien/kienzlefax-fuer-linux/refs/heads/main/installer-modular/modulschnittstelle.py" ] &&
+   [ "$3" = "-o" ]; then exec cp "${TEST_MAIN%/*}/modulschnittstelle.py" "$4"; fi
 if [ "$2" = "-o" ] && [ "$3" = "$TEST_HOST/var/www/html/faxton.mp3" ] &&
    [ "$4" = "https://github.com/thomaskien/kienzlefax-fuer-linux/raw/refs/heads/main/faxton.mp3" ]; then
   echo "Faxton-Testantwort" >"$3"; exit 0
@@ -534,17 +714,24 @@ fi
 echo "$*" >>"$TEST_BLOCKED"; exit 90''')
         for script in self.cache.glob("*.sh"):
             script.write_text('echo "$0" >>"$TEST_TRACE"\n')
+        (self.cache / "extensions.sh").write_text(
+            'echo "[fax-out]" >"$TEST_HOST/etc/asterisk/extensions.conf"\n')
         bootstrap = self.cwd / "kienzlefax-installer.sh"
         shutil.copyfile(self.package / bootstrap.name, bootstrap)
-        self.shell(bootstrap, answers=[
+        answers = [
             "1", *FAX_ANSWERS,  # Vollinstallation
             "n", "", "", "", "",                    # Telefonie aus, Kanalgrenzen
             *([""] * 9),                             # Cache und vorhandene PHP behalten
             "n", "y", "n", "",                      # Build, Bericht, Git-Ref
-        ])
+        ]
+        write(self.web / "kienzlefax.php", "<?php\n$APP_VERSION = '3.5.2';\n")
+        self.assertIn("andere Version", self.shell(bootstrap, answers=answers, success=False))
+        self.assertFalse(self.envfile.exists())
+        write(self.web / "kienzlefax.php", self.old_web)
+        self.shell(bootstrap, answers=answers)
         self.assertIn("KFX_PHONE_QUEUE_ENABLED=n", self.envfile.read_text())
         self.assertIn(str(self.cache / "worker.sh"), self.trace.read_text().splitlines())
-        self.assertEqual((self.web / "kienzlefax.php").read_text(), "ALT\n")
+        self.assertEqual((self.web / "kienzlefax.php").read_text(), self.old_web)
         self.assertEqual((self.web / "faxton.mp3").read_text(), "Faxton-Testantwort\n")
 
     def prepare_regular_provider_install(self):
@@ -719,10 +906,12 @@ echo "$*" >> "$TEST_BLOCKED"; exit 90''')
         with (self.work / MANIFEST).open("a") as f:
             f.write(str(helper) + "\n")
         write(self.work / helper, 'echo "lokaler Worker ausgeführt" >>"$TEST_TRACE"\n')
-        write(self.work / MOD / "worker.sh", "source installer-modular/local-helper.sh\n")
+        worker = self.work / MOD / "worker.sh"
+        write(worker, "source installer-modular/local-helper.sh\nexit 0\n" + worker.read_text())
         write(self.cwd / helper, "exit 94\n")
         for name in ("agi.sh", "scan_ocr.sh", "pdf_with_header.sh", "wireguard-installer.sh"):
-            write(self.work / MOD / name, 'echo "$0" >>"$TEST_TRACE"\n')
+            module = self.work / MOD / name
+            write(module, 'echo "$0" >>"$TEST_TRACE"\nexit 0\n' + module.read_text())
         with (self.work / "kienzlefax.php").open("a") as f:
             f.write("\n<!-- lokaler Webstand -->\n")
         self.pack()
@@ -769,15 +958,17 @@ echo "$*" >> "$TEST_BLOCKED"; exit 90''')
         (self.host / "queue-unavailable").touch()
         result = self.shell(self.package / MAIN, "--kombi", answers=["n", "n", "n", "y", "n"], success=False)
         self.assertIn("Queue praxis nicht geladen", result)
+        (self.host / "queue-unavailable").unlink()
 
         # Eigenständiger Aufruf des Hauptinstallers mit den drei Queue-only-
         # Modulen aus dem Bestandscache, ohne Zugriff auf eine Paketliste.
-        self.envfile.write_text(self.envfile.read_text().replace("KFX_QUEUE_ONLY=n", "KFX_QUEUE_ONLY=y"))
+        self.envfile.write_text(self.envfile.read_text().replace("KFX_QUEUE_ONLY=n", "KFX_QUEUE_ONLY=y")
+                                .replace("KFX_FAX_ENABLED=y", "KFX_FAX_ENABLED=n"))
         for name in ("pjsip-provider.sh", "extensions.sh", "telefonie-queue.sh"):
             shutil.copyfile(self.package / MOD / name, self.cache / name)
         (self.package / MANIFEST).unlink()
         self.trace.unlink()
-        self.shell(self.standalone, answers=["", "n", "", "", "", "n", "n", "y"])
+        self.shell(self.standalone, answers=["", "n", "", "", "", "n", "n", "y", "j"])
         self.assertNotIn("40-web-ssl.sh", self.trace.read_text())
         self.assertNotIn("90-worker-unit.sh", self.trace.read_text())
         self.assertNotIn("[fax-out]", (etc / "extensions.conf").read_text())

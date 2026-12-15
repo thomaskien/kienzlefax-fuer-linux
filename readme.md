@@ -2,7 +2,7 @@
 
 **Faxserver und optionale Asterisk-Telefoniewarteschlange für Arztpraxen und andere kleine Einrichtungen**
 
-**Installer und Weboberfläche:** 3.5.2 · **Zielsystem:** Debian Linux · **Telefonie:** Asterisk/PJSIP
+**Installer und Weboberfläche** 3.5.4 · **Zielsystem** Debian Linux · **Telefonie** Asterisk/PJSIP
 
 [Changelog](CHANGELOG.md) · [Veröffentlichte Installationspakete auf GitHub](https://github.com/thomaskien/kienzlefax-fuer-linux/releases)
 
@@ -39,6 +39,48 @@ erhalten; neue Passwörter werden nur nach expliziter Rückfrage erzeugt.
 Für 1&1 stehen getrennte UDP- und TLS-Templates zur Verfügung. Bei aktivierter Telefoniewarteschlange
 kann außerdem ein separater WireGuard-Telefonie-Installer für die Ausführung im Anschluss gewählt werden.
 
+### KIM einrichten und testen
+
+Für die Installation das lokale Paket wie unten beschrieben verwenden. Der
+Hauptinstaller fragt nach Absenderadresse, SMTP-Server, Port, vollständigem
+SMTP-Benutzernamen mit Aufrufkontext, Passwort und dem LDAP-Server mit Port.
+Die Vorgaben sind 10025 für SMTP und 636 für LDAPS. Beide Verbindungen beginnen
+direkt mit TLS. Die angezeigten SHA-256-Fingerabdrücke mit den vertrauenswürdigen
+Angaben der Gegenstellen abgleichen und einzeln bestätigen. Ein Zertifikatswechsel
+erfordert einen neuen Installerlauf. Die Suche verwendet die Basis
+`dc=data,dc=vzd` mit anonymer Anmeldung.
+
+1. Ein Testdokument ohne Patientendaten auf `kim1` drucken oder unter
+   `pdf-zu-kim` ablegen. Bei mehreren Arbeitsplätzen heißen die Freigaben
+   `pdf-zu-kim1`, `pdf-zu-kim2` usw.
+2. Die Quelle in der Weboberfläche wählen. Die Adresse über die TI-Suche,
+   die gemeinsamen KIM-Favoriten oder direkt eingeben. Weitere Empfänger
+   lassen sich wie beim Fax hinzufügen. Die Vorlage über den Betreff auswählen
+   und Betreff und Text bei Bedarf bearbeiten.
+3. Die ausgewählten PDFs gehen je Adresse in einer eigenen Nachricht an das
+   konfigurierte KIM-Clientmodul. Das **Sendeprotokoll KIM** enthält für jeden
+   Versuch einen PDF-Bericht. Die SMTP-Bestätigung belegt die Annahme durch
+   den Server. Der KIM-Eingang bleibt beim PVS.
+4. Bei einer fehlenden Abschlussbestätigung oder einem Abbruch des Dienstes
+   während des Versands wiederholt der Dienst den Erstversuch einmal automatisch.
+   **Doppelzustellungen sind möglich.** Offene Fälle unter **Sendefehler KIM**
+   prüfen und bei Bedarf einzeln erneut senden.
+
+Der Dienst `kienzlekim.service` hält Aufträge, Anhänge, Favoriten, Vorlagen und
+Berichte unter `/var/lib/kienzlekim`. Für diesen Datenbestand die Datensicherung
+und Speicherbelegung einplanen. Es erfolgt keine automatische Löschung.
+Das SMTP-Passwort liegt in der geschützten Installerdatei und in
+`/etc/kienzlekim/smtp.json`. Weboberfläche und Freigaben im Praxisnetz schützen.
+
+### Telekom-IP-Festnetz
+
+Für Fax und Telefonie die Rufnummer mit Vorwahl eingeben. Das Profil verwendet
+die SIP-ID im Format `+49…` und `tel.t-online.de` als Registrar und Realm.
+Die Authentifizierung erfolgt mit `anonymous@t-online.de` ohne Passwort oder
+mit der kleingeschriebenen E-Mail-Adresse und dem Passwort des Alias.
+Die [Telekom-Hilfe zur SIP-Konfiguration](https://www.telekom.de/hilfe/internet-telefonie/telefonie/voice-over-ip-sip-client)
+beschreibt die Anschlussvoraussetzungen und Netzwerkparameter.
+
 ### DynDNS für den SIP-Trunk
 
 Bei einem öffentlichen Hostnamen übernimmt Asterisk dessen IPv4-Adresse für die
@@ -50,8 +92,10 @@ reinen Telefoniebetrieb. Bei einem regulären Update mit 1&1-TLS das Modul
 Mit `sudo asterisk -rx 'dnsmgr status'` lassen sich Intervall und Anzahl der
 überwachten Einträge prüfen. Meldet ein bestehender Transport nach dem Neuladen
 zu wenige Einträge, startet der Installer Asterisk neu und prüft die überwachten Einträge.
-Erforderliche Neustarts im Installer trennen laufende Gespräche, wartende Anrufer und
-Faxverbindungen. Am Ende des Installerlaufs prüft das Provider-Modul die eingerichteten
+Der Hauptinstaller prüft vor einem Neustart die Asterisk-Kanäle. Bei belegten
+Kanälen bricht er mit Code 4 ab. Zwischen Prüfung und Neustart neu begonnene
+Gespräche und Faxverbindungen können unterbrochen werden.
+Am Ende des Installerlaufs prüft das Provider-Modul die eingerichteten
 Fax- und Telefonieleitungen. Für ausstehende Registrierungen stößt es eine neue Anmeldung
 an. Bleibt sie nach 30 Sekunden erfolglos, startet es Asterisk einmal neu und prüft
 die Registrierungen erneut. Beim regulären Online-Update die geänderten Module aktualisieren.
@@ -80,12 +124,75 @@ und Identify löscht `-` die Vorgabe. Beim ersten regulären Update auf diese Vo
   und übernimmt für `voip2gsm` das Zielformat `national` als Vorgabe.
   [voip2gsm-Vorlage](docs/provider/pjsip-voip2gsm.conf.example)
 
+### Modulschnittstelle 1 ab KienzleFax 3.5.4
+
+Der Universalinstaller ab 1.13 liest `modul.json` und startet im Modulverzeichnis
+`bash ./kienzlefax-installer.sh`. Einzeln sind dieselben Aufrufe aus dem lokalen
+Paket möglich. Der Einstieg findet seine Dateien auch aus anderen Verzeichnissen.
+
+| Argumente | Verhalten |
+|---|---|
+| ohne Parameter | Betriebsart und Fachoptionen interaktiv einrichten |
+| `--status` | Bestand lesend als ein JSON-Objekt melden |
+| `--pruefen` | Paket, Voraussetzungen und gegebenenfalls den übergebenen Plan prüfen |
+| `--installieren --rollenplan kim-fon` | Beispiel für eine neue Installation mit KIM und Telefoniebasis |
+| `--update` | Einen älteren Stand bei unveränderten Rollen aktualisieren |
+| `--konfigurieren` | Fachmenü der installierten Version öffnen |
+| `--konfigurieren --rollenplan fax-kim-fon` | Fehlende Funktionen der installierten Version ergänzen |
+
+Für das Modul sind keine weiteren Kienzle-Module zwingend erforderlich.
+KienzleFon nutzt die Telefoniebasis von KienzleFax. Eine vorhandene Anbindung
+schützt die Praxisqueue vor der Abschaltung. Beim Ergänzen per Rollenplan müssen
+alle bisherigen Funktionen im Ziel enthalten sein. Eine Abwahl im Fachmenü
+erfordert eine gesonderte Bestätigung. Enter oder Nein bricht vor der Umstellung ab.
+
+Für den kombinierten Lauf verweist `KIENZLE_PLAN` auf die absolute, nur lesend
+verwendete Plandatei. Einzelaufrufe benötigen diese Variable nicht.
+Als Ziel ist Debian mit systemd und Python ab 3.9 vorgesehen. Der Universalinstaller
+selbst setzt Python ab 3.11 voraus. Die Vorprüfung führt weder Paketinstallationen
+noch einen Dienstneustart aus. `bash scripts/pack.sh --pruefen` prüft die lokalen
+Paketquellen samt Manifest, Skripten und Prüfsumme des Faxtons ohne Archivbau.
+
+#### Bestand, Update und Wiederanlauf
+
+Nach der Funktionsprüfung steht der technische Status unter
+`/var/lib/kienzle/kienzlefax.json`. Eine ältere Installation wird anhand ihrer
+ENV, Programmdateien und Asterisk-Konfiguration erkannt. Als Versionsnachweis
+dienen unter anderem die gemeinsame Webversion ab 3.5.2 oder die unveränderten
+lokalen Installationsmodule von 3.5.2 und 3.5.3. Bei widersprüchlichem Bestand oder
+fehlendem Versionsnachweis hält der Installer mit Code 3 an.
+
+Für einen Versionswechsel `--update` ohne Rollenargument verwenden. Das Update
+sichert und ersetzt die betroffenen Programmdateien und hinterlegt den Paketstand
+unter `/usr/local/lib/kienzlefax-installer/release`. Die vorhandenen Konfigurationen,
+Netzfreigaben, Rufwege, Drucker, Daten und Dienstaktivierungen bleiben erhalten.
+Asterisk wird für ein Softwareupdate nicht neu gebaut oder neu gestartet. Bei
+belegten Kanälen wartet die Aktualisierung auf einen späteren Aufruf. Nur vorher
+laufende betroffene Worker werden angehalten und wieder gestartet.
+
+Bei einer Unterbrechung bleibt die Sicherung unter
+`/var/lib/kienzlefax-installer/update` erhalten. Status und Vorprüfung melden
+die ausstehende Wiederherstellung. Dazu den Modulinstaller mit `--update`
+erneut aufrufen. Nach erfolgreicher Rücknahme den Bestand prüfen und das
+Update erneut anstoßen. Bei Code 6 nach dem Wiederherstellungsversuch die
+Sicherung aufbewahren und die Anlage vor weiteren Änderungen prüfen.
+
+| Code | Ergebnis |
+|---|---|
+| 0 | Erfolgreich |
+| 1 | Allgemeiner Fehler |
+| 2 | Abbruch |
+| 3 | Voraussetzungen fehlen oder Bestand unklar |
+| 4 | Vorübergehend belegt |
+| 5 | Bisheriger Programmstand und Dienstzustände wiederhergestellt |
+| 6 | Wiederherstellung ausstehend oder manueller Eingriff erforderlich |
+
 ### Lokales Paket mit Menüwahl oder Kombi-Installation
 
 Im Kienzlefax-Arbeitsverzeichnis auf macOS oder Linux packen.
 
 ```bash
-bash scripts/pack.sh --output /absoluter/pfad/kienzlefax.tar.gz
+bash scripts/pack.sh --output /absoluter/pfad/kienzlefax-3.5.4.tar.gz
 ```
 
 Die Positivliste `installer-modular/package-files.txt` legt den Archivinhalt fest.
@@ -94,40 +201,34 @@ Dateien direkt aus dem Arbeitsverzeichnis und erfasst damit auch uncommittete un
 noch ungetrackte Änderungen.
 
 Auf dem Debian-Zielsystem in ein leeres Verzeichnis entpacken und den Installer
-als `root` starten. Für das Installationspaket 3.5.2 gilt folgender Aufruf.
+als `root` starten. Für das Installationspaket 3.5.4 gilt folgender Aufruf.
 
 ```bash
 mkdir -p /opt/kombi
-tar -xzf /absoluter/pfad/kienzlefax-3.5.2.tar.gz -C /opt/kombi
+tar -xzf /absoluter/pfad/kienzlefax-3.5.4.tar.gz -C /opt/kombi
 bash /opt/kombi/kienzlefax/kienzlefax-installer.sh
 ```
 
 Beim Einzelstart erscheint zuerst die Betriebsartwahl. `1` wählt **Vollständiges
-Kienzlefax**, `2` wählt **Nur Telefoniewarteschlange**. Enter übernimmt die
-gespeicherte Betriebsart, auf einem neuen System die Vollinstallation. Bei der
-Vollinstallation ist die Praxisqueue separat wählbar. Beide Betriebsarten verwenden
-die mitgelieferten Projektmodule. Ein Asterisk-Neubau baut in beiden Fällen die
-Faxmodule `res_fax` und `res_fax_spandsp`.
+Kienzlefax**, `2` wählt **Nur Telefoniewarteschlange**, `3` **Nur KIM**,
+`4` **Fax und KIM** und `5` **KIM und Telefoniewarteschlange**. Enter übernimmt die
+gespeicherte Betriebsart, auf einem neuen System die Vollinstallation. Bei den
+Optionen 1 und 4 ist die Praxisqueue separat wählbar. Option 3 überspringt
+Asterisk. Option 5 richtet Asterisk und die Praxisqueue ohne Faxnummer ein.
+Ein Wechsel der Betriebsart entfernt vorhandene Faxkomponenten nicht automatisch.
 
-Universalinstaller 1.7 übergibt die bestätigten Rollen direkt an den Hauptinstaller.
+Diese Rollenpläne gelten für die Einrichtung und Ergänzung. Der bisherige
+direkte Aufruf mit `--rollenplan` bleibt erhalten.
 
 | Rollen auf diesem Server | Aufrufoption | Installation |
 |---|---|---|
 | Fax | `--rollenplan fax` | Vollständiges Kienzlefax, Praxisqueue aus |
 | Fon | `--rollenplan fon` | Nur Telefoniewarteschlange mit Praxisqueue |
 | Fax und Fon | `--rollenplan fax-fon` | Vollständiges Kienzlefax mit Praxisqueue |
-
-Der Rollenplan gilt auch bei vorhandener Grundkonfiguration. Das gemeinsame
-Testarchiv enthält Universalinstaller 1.7 und die drei zugehörigen Modulpakete.
-Im Verzeichnis mit dem Archiv einen neuen Lauf starten.
-
-```bash
-tar -xzf kienzle-universal-1.7-test.1.tar.gz
-sudo bash kienzle-universal-1.7-test.1/kienzle-installieren.sh
-```
-
-Unterbrochene Läufe verwenden ihre gespeicherten Archivkopien. Version 1.6
-übergibt keine Rollen und erfordert noch die manuelle Wahl im Fax-Menü.
+| KIM | `--rollenplan kim` | KIM ohne Asterisk |
+| KIM und Fon | `--rollenplan kim-fon` | KIM und Asterisk mit Praxisqueue ohne Fax |
+| Fax und KIM | `--rollenplan fax-kim` | Fax und KIM ohne Praxisqueue |
+| Fax, KIM und Fon | `--rollenplan fax-kim-fon` | Fax und KIM mit Praxisqueue |
 
 Für einen direkten Aufruf mit fest vorgegebener Vollinstallation und Praxisqueue lautet der Befehl
 `bash /opt/kombi/kienzlefax/installer-modular/kienzlefax-install-modular.sh --kombi`.
@@ -221,8 +322,10 @@ per Adresse auch ohne die lokale Bonjour-Suche.
 Der WireGuard-Folgeinstaller wird nur nach vorheriger Auswahl und erst nach Abschluss der
 Hauptinstallation gestartet. Er erzeugt FRITZ!Box-Konfigurationen ohne Routing, NAT oder
 Firewallregeln. Wird der interne Asterisk-Transport auf WireGuard umgestellt, speichert er Interface,
-VPN-IP, Netz und SIP-Port dauerhaft in `/etc/kienzlefax-installer.env`. Ein Asterisk-Neustart erfolgt
-bei der gewählten Umstellung auch mit aktiven Kanälen. Anschließend prüft der Folgeinstaller
+VPN-IP, Netz und SIP-Port dauerhaft in `/etc/kienzlefax-installer.env`. Beim Aufruf über den
+Hauptinstaller werden die Kanäle vor dem Asterisk-Neustart geprüft. Den eigenständig
+gestarteten Folgeinstaller nur in einer Betriebspause ausführen, da er auch bei aktiven
+Kanälen neu starten kann. Anschließend prüft der Folgeinstaller
 den Transport und den tatsächlich geöffneten UDP-Socket.
 
 **Einfach was ausdrucken auf einem der faxdrucker:**

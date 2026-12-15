@@ -1,0 +1,9 @@
+{
+  "modul": "kienzlefax",
+  "version": "3.5.4",
+  "schnittstelle": 1,
+  "installer": "kienzlefax-installer.sh",
+  "funktionen": ["fax", "kim", "telefoniebasis"],
+  "abhaengigkeiten": {},
+  "kompatibilitaet": {}
+}

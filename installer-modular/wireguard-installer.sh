@@ -337,6 +337,7 @@ restart_asterisk_for_wireguard() {
     local sip_port="$2"
 
     info "Neustart für die neue WireGuard-Bindung. Aktive Verbindungen werden getrennt."
+    if declare -F kfx_check_idle >/dev/null; then kfx_check_idle; fi
     systemctl restart asterisk
     wait_for_asterisk_cli 90 || die "Asterisk CLI ist nach dem Neustart nicht bereit."
     asterisk -rx "pjsip show transport transport-kfx-phone" >/dev/null 2>&1 \

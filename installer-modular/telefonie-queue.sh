@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # IMMER verwenden wenn die optionale Asterisk-Telefoniewarteschlange installiert, aktualisiert oder deaktiviert wird.
+# KFX_TELEKOM_PROFILE=1
 # KFX_PROVIDER_PROFILES=fonial-voip2gsm-v1
 set -euo pipefail
 
@@ -262,13 +263,24 @@ append_provider(){
   password="$(env_value "${prefix}_SIP_PASSWORD")"
   local domain_default="" proxy_default="" identify_default="" client_uri from_user
   case "$provider" in
+    telekom) domain_default="tel.t-online.de" ;;
     fonial)  domain_default="sip.plusnet.de"; proxy_default="sbc.sip.plusnet.de" ;;
     voip2gsm) domain_default="b.vsip.eu" ;;
   esac
   domain="$(env_value "${prefix}_SIP_DOMAIN" "$domain_default")"
   [[ "$provider" != "voip2gsm" ]] || identify_default="$domain"
   client_uri="$(env_value "${prefix}_PJSIP_CLIENT_URI")"
-  client_uri="${client_uri:-sip:${user}@${domain}}"
+  local sip_id="$user" number
+  if [[ "$provider" == telekom ]]; then
+    number="$(env_value "${prefix}_SIP_NUMBER")"
+    case "$number" in
+      0049*) number="${number#00}" ;;
+      0*) number="49${number#0}" ;;
+    esac
+    [[ "$number" =~ ^49[1-9][0-9]+$ ]] || die "Telekom-Rufnummer ungültig."
+    sip_id="+$number"
+  fi
+  client_uri="${client_uri:-sip:${sip_id}@${domain}}"
   from_user="$(env_value "${prefix}_PJSIP_FROM_USER")"
   proxy="$(env_value "${prefix}_SIP_OUTBOUND_PROXY" "$proxy_default")"
   identify="$(env_value "${prefix}_SIP_IDENTIFY_MATCH" "$identify_default")"
@@ -293,17 +305,26 @@ append_provider(){
     aor_contact="sip:${domain}"
   fi
 
-  [[ -n "$user" && -n "$password" && -n "$domain" ]] \
+  [[ -n "$user" && -n "$domain" && ( -n "$password" ||
+      ( "$provider" == telekom && "$user" == anonymous@t-online.de ) ) ]] \
     || die "Providerdaten fuer Telefonie-${role} sind unvollstaendig."
   [[ "$expiration" =~ ^[0-9]+$ ]] || die "Ungueltige Registration Expiration fuer Telefonie-${role}."
 
-  local password_cfg proxy_line="" line_config="" contact_user="$user" codecs="g722,alaw,ulaw"
+  local auth_type=userpass realm="" credential proxy_line="" line_config="" contact_user="$sip_id" codecs="g722,alaw,ulaw"
+  credential="password=$(ast_cfg_value "$password")"
+  if [[ "$provider" == telekom ]]; then
+    line_config="$(printf 'line=yes\nendpoint=%s' "$endpoint")"
+    realm="realm=tel.t-online.de"
+    if [[ -z "$password" ]]; then
+      auth_type=md5
+      credential="md5_cred=$(printf '%s:tel.t-online.de:' "$user" | md5sum | cut -d' ' -f1)"
+    fi
+  fi
   if [[ "$provider" == "voip2gsm" || "$provider" == "fonial" ]]; then
     line_config="$(printf 'line=yes\nendpoint=%s' "$endpoint")"
     contact_user="$(env_value "${prefix}_SIP_NUMBER")"
     codecs="alaw,ulaw"
   fi
-  password_cfg="$(ast_cfg_value "$password")"
   if [[ -n "$proxy" ]]; then
     local proxy_uri
     # Auch komplette Proxy-URIs aus bestehenden ENV-Dateien akzeptieren.
@@ -329,9 +350,10 @@ ${proxy_line}
 
 [${object_prefix}-auth]
 type=auth
-auth_type=userpass
+auth_type=${auth_type}
 username=$(ast_cfg_value "$user")
-password=${password_cfg}
+${realm}
+${credential}
 
 [${object_prefix}-aor]
 type=aor
@@ -353,7 +375,7 @@ rtp_symmetric=yes
 force_rport=yes
 t38_udptl=no
 t38_udptl_nat=no
-from_user=$(ast_cfg_value "${from_user:-$user}")
+from_user=$(ast_cfg_value "${from_user:-$sip_id}")
 from_domain=${domain}
 send_pai=yes
 send_rpid=yes
@@ -707,6 +729,7 @@ chmod 0640 "$PJSIP_MAIN" "$PJSIP_PHONE" "$EXTENSIONS_MAIN" "$EXTENSIONS_PHONE" "
 
 if [[ "$PJSIP_RESTART_REQUIRED" == "y" ]]; then
   sep "Neustart für den Telefonie-Transport. Aktive Verbindungen werden getrennt."
+  if declare -F kfx_check_idle >/dev/null; then kfx_check_idle; fi
   systemctl restart asterisk
   wait_for_asterisk_cli 90 || die "Asterisk CLI ist nach dem Neustart nicht bereit."
 else

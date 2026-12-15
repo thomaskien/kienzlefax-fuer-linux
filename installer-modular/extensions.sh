@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # IMMER verwenden wenn der KienzleFax-Dialplan fuer Fax und den gemeinsamen Provider-Eingang geschrieben wird.
 # KFX_PROVIDER_PROFILES=fonial-voip2gsm-v1
+# KFX_TELEKOM_PROFILE=1
 set -euo pipefail
 
 ENVFILE="/etc/kienzlefax-installer.env"
@@ -453,6 +454,47 @@ else
   sed -i 's/__KFX_PHONE_ROUTE__/; Telefoniewarteschlange deaktiviert./g' "$EXT"
 fi
 
+# Beim Update können die gespeicherten DIDs noch mit 0 oder 0049 beginnen.
+# Eine Telekom-Registrierung verwendet im Contact immer die +49-Schreibweise.
+if [[ "${KFX_PROVIDER:-}" == telekom || "${KFX_PHONE_IN_PROVIDER:-}" == telekom ]]; then
+  python3 - "$EXT" "${KFX_PROVIDER:-}" "${KFX_SIP_NUMBER:-}" "$KFX_FAX_DID" \
+    "$KFX_PHONE_QUEUE_ENABLED" "${KFX_PHONE_IN_PROVIDER:-}" "$KFX_PHONE_IN_DID" <<'PY'
+from pathlib import Path
+import sys
+
+file, fax_provider, number, fax, enabled, phone_provider, phone = sys.argv[1:]
+routes = {}
+aliases = []
+for provider, contact, did, target in (
+    (fax_provider, number, fax, f"fax-in,{fax},1"),
+    (phone_provider, phone, phone if enabled == "y" else "", "kfx-phone-in,s,1"),
+):
+    if not did:
+        continue
+    names = [did]
+    if provider == "telekom":
+        if contact.startswith("0049"):
+            contact = contact[2:]
+        elif contact.startswith("0"):
+            contact = "49" + contact[1:]
+        if not contact.isdigit():
+            sys.exit("Ungültige Telekom-Rufnummer.")
+        if contact != did:
+            names.append(contact)
+            aliases.append(f"exten => {contact},1,Goto({target})\n")
+    for name in names:
+        if name in routes:
+            sys.exit("Telekom-Ziel ist nicht eindeutig. Fax- und Telefonie-DID prüfen.")
+        routes[name] = target
+path = Path(file)
+marker = "[kfx-provider-in]\n"
+path.write_text(path.read_text().replace(marker, marker + "".join(aliases), 1))
+PY
+fi
+
 printf '\n#tryinclude "/etc/asterisk/extensions-kfx-telefonie.conf"\n' >>"$EXT"
+if [[ "${KFX_KEEP_PHONE:-n}" == y && -s /etc/asterisk/extensions-kienzlefon.conf ]]; then
+  printf '\n#tryinclude "/etc/asterisk/extensions-kienzlefon.conf"\n' >>"$EXT"
+fi
 
 asterisk -rx "dialplan reload" || true
