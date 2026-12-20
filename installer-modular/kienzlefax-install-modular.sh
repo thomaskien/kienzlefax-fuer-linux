@@ -2,9 +2,14 @@
 # ==============================================================================
 # kienzlefax-install-modular.sh
 #
-# Version: 3.5.6
-# Stand:   2026-12-19
+# Version: 3.5.7
+# Stand:   2026-12-20
 # Autor:   Dr. Thomas Kienzle
+#
+# NEU in 3.5.7:
+# - Zielformat je Telefonieanschluss unter Punkt 3 / W und bei Providerwechsel.
+# - Telekom-Festnetz mit +49, individuelle Wahlformate und Faxwege erhalten.
+# - Vorhandene KienzleFon-Mobilziele bei freier Anlage abgleichen und prüfen.
 #
 # NEU in 3.5.6:
 # - Separate Telefonie-Ausgangsleitung im Fachmenü einrichten, ändern und entfernen.
@@ -3827,6 +3832,10 @@ elif [[ "${KFX_RUN_WIREGUARD_INSTALLER:-n}" == y ]]; then
   require_package_file "$project_module_dir/wireguard-installer.sh"
 fi
 
+if [[ "${KFX_PHONE_QUEUE_ENABLED:-n}" == y && "$setup_mode" != add-kim && "$setup_mode" != keep-fon ]]; then
+  grep -Fxq '# KFX_PHONE_FORMATS=1' "$project_module_dir/telefonie-queue.sh" ||
+    die "Modulcache: telefonie-queue.sh für die Wahlregeln aktualisieren."
+fi
 if [[ "${KFX_FAX_ENABLED:-y}" == y && ( "${KFX_FAX_LINE_COUNT:-1}" != 1 || "${KFX_FAX_1_RECEIVE:-y}" != y ) ]]; then
   for module in extensions.sh pjsip-provider.sh; do
     grep -Fxq '# KFX_FAX_LINES=1' "$project_module_dir/$module" ||

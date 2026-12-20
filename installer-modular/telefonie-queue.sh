@@ -417,6 +417,7 @@ copy_german_prompts(){
 
 # KFX_FAX_LINES=1
 # KFX_PHONE_TRUNKS=2
+# KFX_PHONE_FORMATS=1
 # Nur die gewählte Leitung vorbereiten. Geräte und Warteschlange bleiben unberührt.
 if [[ "${1:-}" == --render-provider ]]; then
   [[ $# == 3 && "$2" == /* && -d "$2" && ( "$3" == in || "$3" == out ) ]] || exit 3
@@ -499,11 +500,9 @@ EOF
   done
 
   append_provider IN "kfx-phone-in" "kfx-phone-in-endpoint"
-  OUT_PROVIDER="${KFX_PHONE_IN_PROVIDER:-}"
   OUT_ENDPOINT="kfx-phone-in-endpoint"
   if [[ "${KFX_PHONE_SEPARATE_OUTBOUND:-n}" == "y" ]]; then
     append_provider OUT "kfx-phone-out" "kfx-phone-out-endpoint"
-    OUT_PROVIDER="${KFX_PHONE_OUT_PROVIDER:-}"
     OUT_ENDPOINT="kfx-phone-out-endpoint"
   fi
   if [[ "$SIPGATE_OVERFLOW_ENABLED" == "y" ]]; then
@@ -557,6 +556,9 @@ exten => _+X.,1,Goto(00${EXTEN:1},1)
 exten => _0049X.,1,Goto(0${EXTEN:4},1)
 exten => _49X.,1,Goto(0${EXTEN:2},1)
 ; END voip2gsm
+; BEGIN KFX plus
+exten => _+49X.,1,Goto(0049${EXTEN:3},1)
+; END KFX plus
 
 exten => _X.,1,NoOp(KienzleFax Telefonie ausgehend)
  same => n,GotoIf($["__KFX_PHONE_OUT_COUNTS_PROVIDER_LIMIT__"!="y"]?dial)
@@ -565,6 +567,15 @@ exten => _X.,1,NoOp(KienzleFax Telefonie ausgehend)
  same => n,NoOp(KFX PHONE outgoing rejected: primary provider capacity full)
  same => n,Hangup(17)
  same => n(dial),Set(CALLERID(num)=__KFX_PHONE_OUT_NUMBER__)
+; BEGIN KFX Zielformat
+ same => n,Set(KFX_SIP_TARGET=${EXTEN})
+ same => n,ExecIf($["${EXTEN:0:4}"="0049"]?Set(KFX_SIP_TARGET=${EXTEN:2}))
+ same => n,ExecIf($[${REGEX("^0[1-9][0-9]+$" ${EXTEN})}]?Set(KFX_SIP_TARGET=49${EXTEN:1}))
+ same => n,GotoIf($[${REGEX("^49[0-9]+$" ${KFX_SIP_TARGET})}=0]?unformatted)
+ same => n,Dial(PJSIP/__KFX_TARGET_PREFIX__${KFX_SIP_TARGET}@__KFX_PHONE_OUT_ENDPOINT__,120)
+ same => n,Hangup()
+ same => n(unformatted),NoOp(KienzleFax Ziel unveraendert)
+; END KFX Zielformat
  same => n,Dial(PJSIP/${EXTEN}@__KFX_PHONE_OUT_ENDPOINT__,120)
  same => n,Hangup()
 EOF
@@ -606,9 +617,8 @@ else:
     text = text[:start] + "; Sipgate-Ueberlauf deaktiviert.\n\n" + text[end:]
 path.write_text(text, encoding="utf-8")
 PY
-  if [[ "$OUT_PROVIDER" != "voip2gsm" ]]; then
-    sed -i '/^; BEGIN voip2gsm$/,/^; END voip2gsm$/d' "$EXTENSIONS_TMP"
-  fi
+  interface="${KFX_INTERFACE:-$(dirname -- "${BASH_SOURCE[0]}")/modulschnittstelle.py}"
+  python3 -IB "$interface" --wahl-intern "$ENVFILE" "$EXTENSIONS_TMP" "${BASH_SOURCE[0]}"
   sed -i "s/__KFX_QUEUE_MAX_WAITING__/${QUEUE_MAX_WAITING}/g" "$EXTENSIONS_TMP"
 
   if [[ "$QUEUE_ONLY" == "y" ]]; then

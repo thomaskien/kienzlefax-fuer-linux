@@ -462,6 +462,11 @@ esac
                       "realm=tel.t-online.de", "md5_cred=", "from_user=+49305550101", "line=yes"):
             self.assertIn(value, phone)
         self.assertNotIn("anonymous@t-online.de@", phone)
+        local = (etc / "extensions-kfx-telefonie.conf").read_text()
+        self.assertIn("Dial(PJSIP/+${KFX_SIP_TARGET}@kfx-phone-in-endpoint,120)", local)
+        self.assertIn("exten => _+49X.,1,Goto(0049${EXTEN:3},1)", local)
+        self.assertNotIn("__KFX_TARGET_PREFIX__", local)
+        self.assertNotIn("BEGIN voip2gsm", local)
 
     def test_telekom_fax_and_retrofit_kim(self):
         import json

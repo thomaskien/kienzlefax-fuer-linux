@@ -383,6 +383,34 @@ exten => 5003,1,Goto(kzf-in-direct-red,5003,1)
         self.assertNotIn("BEGIN voip2gsm", plan.read_text())
         self.assertIn("CALLERID(num)=1002", plan.read_text())
 
+    def test_sip_format_dialog(self):
+        baseline = self.snapshot()
+        plan = self.ast/"extensions-kfx-telefonie.conf"
+        self.fixture.call("--konfigurieren", answers=["3", "w", "h", "2", "n"], code=2)
+        self.assertEqual(self.snapshot(), baseline)
+        self.fixture.call("--konfigurieren", answers=["3", "w", "h", "2", "j"])
+        self.assertIn("Dial(PJSIP/+${KFX_SIP_TARGET}@kfx-phone-in-endpoint,120)", plan.read_text())
+        self.assertIn('KFX_PHONE_IN_SIP_TARGET_FORMAT="e164_plus"', self.env.read_text())
+        self.fixture.call("--konfigurieren", answers=["3", "w", "h", ""])
+        self.assertEqual(plan.read_text().count("BEGIN KFX Zielformat"), 1)
+        self.fixture.call("--konfigurieren", answers=["3", "w", "h", "1", "j"])
+        self.assertEqual(plan.read_bytes(), baseline[plan])
+        for path, data in baseline.items():
+            if path != self.env:
+                self.assertEqual(data, path.read_bytes(), str(path))
+
+    def test_wahlregel_separate_line(self):
+        self.attach()
+        self.fixture.call("--konfigurieren", answers=["3", "a", *account("8008", new=True), "j", "j"])
+        self.fixture.call("--konfigurieren", answers=["3", "w", "a", "2", "j"])
+        self.assertIn('"kfx-phone-out-endpoint" = "e164_plus"', self.toml.read_text())
+        self.assertNotIn('"kfx-phone-in-endpoint" =', self.toml.read_text())
+        before = self.toml.read_bytes()
+        self.fixture.call("--konfigurieren", answers=["3", "w", "a", ""])
+        self.assertEqual(before, self.toml.read_bytes())
+        self.fixture.call("--konfigurieren", answers=["3", "w", "a", "1", "j"])
+        self.assertNotIn("e164_plus", self.toml.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

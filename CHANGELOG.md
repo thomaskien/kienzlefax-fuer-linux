@@ -1,5 +1,16 @@
 # KienzleFax – Changelog
 
+## 3.5.7 · 20. Dezember 2026
+
+KienzleFax 3.5.7 behebt einen Fehler bei ausgehenden Anrufen über Telekom-Festnetz. Der Anschluss konnte deutsche Rufnummern im Format `49…` ohne Plus mit `404 Not Found` ablehnen.
+
+- **Wahlregeln je Anschluss.** Im Fachmenü unter **3 → W** lässt sich für die Hauptleitung und eine separate Ausgangsleitung jeweils `+49…`, `0…` oder `49…` wählen. Die Provider-Vorgabe lässt sich jederzeit wiederherstellen.
+- **Providerwechsel.** Telekom-Festnetz verwendet für deutsche Ziele standardmäßig `+49…`, voip2gsm weiterhin `0…`. Bei einem Providerwechsel passt der Installer automatisch gesetzte Vorgaben an. Eigene Einstellungen bleiben erhalten. Die Standardwahl über 1&1, Faxversand, Absenderrufnummern, Sperr- und Notrufregeln bleiben unverändert.
+- **Handy-Nebenstellen.** Auf Anlagen mit KienzleFon prüft der Installer auch die im Rufplan gespeicherten Mobilziele. So korrigiert er ein veraltetes Format sowohl für Anrufe zur Handy-Nebenstelle als auch für den Rückruf der App.
+- **Update von 3.5.6.** Bei freier Anlage gleicht `--update` die Wahlregeln ab. Einen geänderten Rufplan lädt der Installer neu und prüft die Mobilziele. Bei einem Fehler stellt er den vorherigen Stand wieder her. Wurde KienzleFon erst nachträglich installiert, lässt sich der Abgleich über **3 → W** mit **Enter** erneut starten.
+
+[Installationspaket](https://github.com/thomaskien/kienzlefax-fuer-linux/releases/download/v3.5.7/kienzlefax-3.5.7.tar.gz) · [SHA-256-Prüfsumme](https://github.com/thomaskien/kienzlefax-fuer-linux/releases/download/v3.5.7/kienzlefax-3.5.7.tar.gz.sha256) · [Anleitung](readme.md#rufnummern-wahlregeln-und-zugriffsschutz)
+
 ## 3.5.6 · 19. Dezember 2026
 
 - **Telefonie-Anschlüsse.** Unter Punkt 3 lässt sich eine separate Ausgangsleitung mit Rufnummer, Provider und SIP-Zugang einrichten, ändern oder entfernen. Nach dem Entfernen übernimmt die Hauptleitung wieder ausgehende Gespräche. Eine reine Änderung der Hauptnummer lässt den separaten Ausgang bestehen.

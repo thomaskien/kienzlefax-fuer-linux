@@ -2,7 +2,7 @@
 
 **Faxserver und optionale Asterisk-Telefoniewarteschlange für Arztpraxen und andere kleine Einrichtungen**
 
-**Installer und Weboberfläche** 3.5.6 · **Zielsystem** Debian Linux · **Telefonie** Asterisk/PJSIP
+**Installer und Weboberfläche** 3.5.7 · **Zielsystem** Debian Linux · **Telefonie** Asterisk/PJSIP
 
 [Changelog](CHANGELOG.md) · [Veröffentlichte Installationspakete auf GitHub](https://github.com/thomaskien/kienzlefax-fuer-linux/releases)
 
@@ -39,9 +39,9 @@ erhalten; neue Passwörter werden nur nach expliziter Rückfrage erzeugt.
 Für 1&1 stehen getrennte UDP- und TLS-Templates zur Verfügung. Bei aktivierter Telefoniewarteschlange
 kann außerdem ein separater WireGuard-Telefonie-Installer für die Ausführung im Anschluss gewählt werden.
 
-### Rufnummern und Zugriffsschutz ab 3.5.6
+### Rufnummern, Wahlregeln und Zugriffsschutz
 
-Eine Anlage mit 3.5.4 oder 3.5.5 zuerst mit dem lokalen Paket 3.5.6 aktualisieren.
+Eine Anlage mit älterem Stand zuerst mit dem lokalen Paket 3.5.7 aktualisieren.
 Anschließend im Universalinstaller **Kienzlefax / KIM → Konfigurieren**
 wählen oder im entpackten KienzleFax-Verzeichnis die beiden Schritte einzeln ausführen.
 
@@ -50,7 +50,7 @@ bash ./kienzlefax-installer.sh --update
 bash ./kienzlefax-installer.sh --konfigurieren
 ```
 
-Bei bereits installiertem 3.5.6 genügt der zweite Aufruf. Das Fachmenü
+Bei bereits installiertem 3.5.7 genügt der zweite Aufruf. Das Fachmenü
 erscheint auch beim direkten Start auf einer eingerichteten Anlage.
 Die verfügbaren Punkte hängen von den installierten Funktionen ab.
 
@@ -58,7 +58,7 @@ Die verfügbaren Punkte hängen von den installierten Funktionen ab.
 |---|---|
 | 1 | Vollständige Konfiguration und Betriebsartwahl |
 | 2 | Faxnummern hinzufügen, bearbeiten, entfernen und Standardabsender festlegen |
-| 3 | Telefonie-Anschlüsse konfigurieren |
+| 3 | Telefonie-Anschlüsse und SIP-Zielformate konfigurieren |
 | 4 | KIM einrichten, bearbeiten oder mit ausdrücklicher Bestätigung deaktivieren |
 | 5 | Maximale Zahl wartender Anrufer in der Praxisqueue ändern |
 | 6 | SMB- und Web-Passwortschutz konfigurieren |
@@ -78,6 +78,33 @@ Standardmäßig zählen die Gespräche zur Haupt-Kanalgrenze. Eine Ausnahme
 erfordert eine zusätzliche Bestätigung. **3 → E** entfernt den separaten
 Ausgang nach Bestätigung. Anschließend nutzt die Anlage wieder die Hauptleitung.
 **3 → H** ändert nur den Hauptanschluss, wenn der separate Ausgang eingerichtet ist.
+
+**Wahlregeln ab 3.5.7.** Unter **3 → W** die Hauptleitung mit **H** oder
+die separate Ausgangsleitung mit **A** wählen. Das Zielformat bestimmt, wie
+der Anschluss eine deutsche Zielrufnummer an den Provider übergibt.
+Die Absenderrufnummer, die Faxwahl und die Berechtigungen bleiben dabei erhalten.
+
+| Auswahl | Format |
+|---|---|
+| Enter | Einstellung beibehalten und gespeicherte Mobilziele prüfen |
+| 1 | Provider-Vorgabe wiederherstellen |
+| 2 | `+49…` (`e164_plus`) |
+| 3 | `0…` (`national`) |
+| 4 | `49…` (`digits`) |
+
+Telekom-Festnetz verwendet standardmäßig `+49…`, voip2gsm `0…`. Für andere
+Anschlüsse einschließlich 1&1 gilt ohne Auswahl die bisherige Wahlweise.
+Bei einem Providerwechsel folgen automatische Vorgaben dem neuen Provider.
+Eine eigene Auswahl bleibt bestehen, bis sie ausdrücklich geändert wird.
+Erst **J** bestätigt die angezeigten Änderungen.
+
+Bei vorhandenem KienzleFon berücksichtigt der Installer die Einträge in
+`[wahlregeln].sip_zielformate`. Er verwendet die installierte KienzleFon-Version
+zur Prüfung und Erzeugung der Mobilziele. Ein Anruf zur Handy-Nebenstelle und
+der Rückruf der App verwenden dasselbe gespeicherte Ziel. Wird KienzleFon
+erst später hinzugefügt, unter **3 → W** den Abgleich erneut aufrufen.
+Die Auswahl einer eigenen Leitung für den ersten Anruf zum Handy bleibt
+Aufgabe von KienzleFon.
 Nach dem Wechsel bei einem Testanruf die übermittelte Nummer kontrollieren.
 
 **Zugriffsschutz.** Bei der ersten Einrichtung von Fax oder KIM fragt der
@@ -252,8 +279,11 @@ fehlendem Versionsnachweis hält der Installer mit Code 3 an.
 
 Für einen Versionswechsel `--update` ohne Rollenargument verwenden. Das Update
 sichert und ersetzt die betroffenen Programmdateien und hinterlegt den Paketstand
-unter `/usr/local/lib/kienzlefax-installer/release`. Die vorhandenen Konfigurationen,
-Netzfreigaben, Rufwege, Drucker, Daten und Dienstaktivierungen bleiben erhalten.
+unter `/usr/local/lib/kienzlefax-installer/release`. Ab 3.5.7 prüft es außerdem
+die Zielformate der Telefonieanschlüsse und korrigiert bei Bedarf die zugehörigen
+Wahlregeln und Mobilziele. Ein geänderter Rufplan wird bei freier Anlage neu
+geladen und geprüft. Eigene Wahlformate, Rufverteilung, Netzfreigaben, Drucker,
+Daten und Dienstaktivierungen bleiben erhalten.
 Asterisk wird für ein Softwareupdate nicht neu gebaut oder neu gestartet. Bei
 belegten Kanälen wartet die Aktualisierung auf einen späteren Aufruf. Nur vorher
 laufende betroffene Worker werden angehalten und wieder gestartet.
@@ -280,7 +310,7 @@ Sicherung aufbewahren und die Anlage vor weiteren Änderungen prüfen.
 Im Kienzlefax-Arbeitsverzeichnis auf macOS oder Linux packen.
 
 ```bash
-bash scripts/pack.sh --output /absoluter/pfad/kienzlefax-3.5.6.tar.gz
+bash scripts/pack.sh --output /absoluter/pfad/kienzlefax-3.5.7.tar.gz
 ```
 
 Die Positivliste `installer-modular/package-files.txt` legt den Archivinhalt fest.
@@ -289,11 +319,11 @@ Dateien direkt aus dem Arbeitsverzeichnis und erfasst damit auch uncommittete un
 noch ungetrackte Änderungen.
 
 Auf dem Debian-Zielsystem in ein leeres Verzeichnis entpacken und den Installer
-als `root` starten. Für das Installationspaket 3.5.6 gilt folgender Aufruf.
+als `root` starten. Für das Installationspaket 3.5.7 gilt folgender Aufruf.
 
 ```bash
 mkdir -p /opt/kombi
-tar -xzf /absoluter/pfad/kienzlefax-3.5.6.tar.gz -C /opt/kombi
+tar -xzf /absoluter/pfad/kienzlefax-3.5.7.tar.gz -C /opt/kombi
 bash /opt/kombi/kienzlefax/kienzlefax-installer.sh
 ```
 

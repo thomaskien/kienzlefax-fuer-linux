@@ -15,7 +15,7 @@ import tempfile
 import time
 
 MODULE = "kienzlefax"
-VERSION = "3.5.6"
+VERSION = "3.5.7"
 ROLES = ("fax", "kim", "fon", "fax-kim", "fax-fon", "kim-fon", "fax-kim-fon")
 FEATURES = {"fax": "fax", "kim": "kim", "fon": "telefoniebasis"}
 ROOT = Path("/")
@@ -518,6 +518,9 @@ def restore():
                 atomic(path, copy.read_bytes(), attributes=copy)
             else:
                 path.unlink(missing_ok=True)
+        changed = {Path(entry["path"]) for entry in info["files"]} & {PHONE_PLAN, FON_PLAN}
+        if changed:
+            reload_numbers(changed, False)
         restart(states)
         require(installed() == info["before"], "Alter Versionsstand konnte nicht bestätigt werden.")
         check_phone(features)
@@ -535,9 +538,32 @@ def check_targets(contents, features):
         require(path.is_file() and path.resolve() == path, f"Bestandsdatei fehlt oder ist verlinkt: {path}")
 
 
+@contextlib.contextmanager
+def phone_lock():
+    with ENV.open("rb") as source:
+        try:
+            fcntl.flock(source, fcntl.LOCK_NB | fcntl.LOCK_EX)
+        except BlockingIOError as exc:
+            raise Problem("Die Telefoniekonfiguration wird gerade bearbeitet.", 4) from exc
+        yield
+
+
+def update_targets(contents):
+    with tempfile.TemporaryDirectory() as name:
+        originals = number_files()
+        rules = target_changes(Path(name).resolve(), originals, settings(ENV),
+                               contents["installer-modular/telefonie-queue.sh"].decode())
+        require(number_files() == originals, "Die Telefoniekonfiguration hat sich zwischenzeitlich geändert.")
+        return originals, rules
+
+
 def update(contents, before):
     features = active(before)
     programs = program_files(contents, features)
+    rules = {}
+    if "telefoniebasis" in features:
+        originals, rules = update_targets(contents)
+        programs.update(rules)
     states = {name: service_active(name) for name in services(features)}
     require(installed() == before, "Bestand hat sich vor dem Update geändert.")
     check_request("update", None, before)
@@ -554,11 +580,17 @@ def update(contents, before):
                 restart(states)
                 commit()
                 raise
+        if rules:
+            require(number_files() == originals, "Telefoniekonfiguration während der Aktualisierung geändert.")
         for path, data in programs.items():
             mode = 0o755 if path.parent == LIB / "modules" else 0o644
             atomic(path, data, mode, path if path.exists() else None, changed=True)
         for path, data in programs.items():
             require(path.read_bytes() == data, f"Installierte Datei weicht ab: {path.name}")
+        if rules:
+            idle()
+            reload_numbers(rules, False)
+            print("[OK] SIP-Zielformate abgeglichen und Telefonie geprüft.")
         restart(states)
         check_components(features)
         check_phone(features)
@@ -843,9 +875,84 @@ def phone_trunk(env, role):
     return {k: env[prefix+k] for k in PROVIDER_FIELDS if prefix+k in env}
 
 
+PROVIDER_FORMAT = {"telekom": "e164_plus", "voip2gsm": "national"}
+TARGET_FORMATS = {"auto": "Provider-Vorgabe", "e164_plus": "+49…", "national": "0…", "digits": "49…"}
+
+
+def phone_roles(env):
+    return ("IN", "OUT") if env.get("KFX_PHONE_SEPARATE_OUTBOUND") == "y" else ("IN",)
+
+
+def phone_endpoint(role):
+    return f"kfx-phone-{role.lower()}-endpoint"
+
+
+def format_key(role):
+    return f"KFX_PHONE_{role}_SIP_TARGET_FORMAT"
+
+
+def target_format(env, role):
+    value = env.get(format_key(role), "auto")
+    require(value in TARGET_FORMATS, "Ungültiges SIP-Zielformat.")
+    if value == "auto":
+        return PROVIDER_FORMAT.get(env.get(f"KFX_PHONE_{role}_PROVIDER"))
+    return value
+
+
 def outgoing(env):
     role = "OUT" if env.get("KFX_PHONE_SEPARATE_OUTBOUND") == "y" else "IN"
-    return f"kfx-phone-{role.lower()}-endpoint", env[f"KFX_PHONE_{role}_SIP_NUMBER"]
+    return phone_endpoint(role), env[f"KFX_PHONE_{role}_SIP_NUMBER"]
+
+
+def local_targets(text, template, env):
+    """Nur die markierten Wahlregeln des eigenen Asterisk-Ausgangs ersetzen."""
+    fmt = target_format(env, phone_roles(env)[-1])
+    start = "[kfx-phone-local]\n"
+    local = section(text, "kfx-phone-local")
+    endpoint = outgoing(env)[0]
+    dial = " same => n,Dial(PJSIP/${EXTEN}@"+endpoint+",120)\n"
+    result = local
+    for label, enable, anchor in (("voip2gsm", fmt == "national", start),
+                                  ("KFX plus", fmt in ("digits", "e164_plus"), start),
+                                  ("KFX Zielformat", fmt in ("digits", "e164_plus"), dial)):
+        pattern = re.compile(r"(?ms)^; BEGIN "+label+r"\n.*?^; END "+label+r"\n")
+        blocks = pattern.findall(template)
+        require(len(blocks) == 1, "Bitte telefonie-queue.sh für Wahlregeln aktualisieren.")
+        block = blocks[0].replace("__KFX_PHONE_OUT_ENDPOINT__", endpoint).replace(
+            "__KFX_TARGET_PREFIX__", "+" if fmt == "e164_plus" else "")
+        result, count = pattern.subn(lambda _: block if enable else "", result)
+        require(count <= 1, "Wahlregel mehrfach vorhanden.")
+        if enable and not count:
+            require(result.count(anchor) == 1, "Telefonie-Ausgang nicht eindeutig.")
+            result = result.replace(anchor, start+block if anchor == start else block+dial, 1)
+    if fmt or result != local:
+        require(result.count(dial) == 1, "Ausgangsleitung im Rufplan stimmt nicht mit der Konfiguration überein.")
+    return text.replace(local, result, 1)
+
+
+def edit_formats(work, env):
+    roles = phone_roles(env)
+    formats = {}
+    if FON_CONFIG.is_file():
+        formats = fon_data(FON_CONFIG.read_text()).get("wahlregeln", {}).get("sip_zielformate", {})
+    print("SIP-Zielformat für deutsche Telefonziele. Fax und Absenderrufnummer bleiben unverändert.")
+    for role, name in zip(roles, ("H  Hauptleitung", "A  Separate Ausgangsleitung")):
+        key = registered_endpoint(role)
+        provider_name = env[f"KFX_PHONE_{role}_PROVIDER"]
+        value = formats.get(key, target_format(env, role))
+        print(f"  {name} ({provider_name})  {TARGET_FORMATS.get(value, 'unverändert')}")
+    choice = ask("Leitung (0 abbrechen)", "h", "ha0" if len(roles) == 2 else "h0")
+    require(choice != "0", "Abgebrochen.", 2)
+    role = "IN" if choice == "h" else "OUT"
+    print("  Enter  Bestehendes Format beibehalten und Rufplan abgleichen")
+    for i, (name, label) in enumerate(TARGET_FORMATS.items(), 1):
+        print(f"  {i}  {label} ({name})")
+    option = ask("Zielformat (0 abbrechen)", "", ("", "0", "1", "2", "3", "4"))
+    require(option != "0", "Abgebrochen.", 2)
+    if option:
+        value = tuple(TARGET_FORMATS)[int(option)-1]
+        revise(work / "options", {format_key(role): value})
+        (work / ("format-"+role)).touch()
 
 
 def edit_phone(work):
@@ -859,9 +966,13 @@ def edit_phone(work):
         print("  E  Ausgangsleitung entfernen und wieder die Hauptnummer verwenden")
     else:
         print("  A  Separate Ausgangsleitung einrichten")
+    print("  W  Wahlregeln und SIP-Zielformate")
     print("  0  Abbrechen")
-    choice = ask("Auswahl", "h", "hae0" if separate else "ha0")
+    choice = ask("Auswahl", "h", "haew0" if separate else "haw0")
     require(choice != "0", "Abgebrochen.", 2)
+    if choice == "w":
+        edit_formats(work, env)
+        return "w"
     if choice == "h":
         require(env.get("KFX_PHONE_IN_PROVIDER") != "manual", "Manuellen Telefonietrunk separat verwalten.")
         if separate:
@@ -896,7 +1007,7 @@ def edit_phone(work):
             print("Ohne Anrechnung kann die Kanalgrenze des Providers überschritten werden.")
             require(yes("Ausgangsleitung wirklich von der Grenze ausnehmen?"), "Abgebrochen.", 2)
             updates["KFX_PHONE_OUT_COUNTS_PROVIDER_LIMIT"] = "n"
-        revise(path, updates)
+        revise(path, updates, [format_key("OUT")] if choice == "e" else [])
         return
 
 
@@ -1346,13 +1457,85 @@ def merge_trunks(text, generated, names, first, *, adding=False):
     return pattern.sub(lambda m: merged if m[1] == first else "", text)
 
 
-def sync_fon(work, original, old, env, change_main):
+def fon_data(text):
     try:
         import tomllib
     except ImportError:
         raise Problem("Für die KienzleFon-Konfiguration wird Python ab 3.11 benötigt.")
+    return tomllib.loads(text)
+
+
+def registered_endpoint(role):
+    # Registrierungen mit line=yes benennen auch einen individuell vergebenen Endpunkt.
+    prefix = f"kfx-phone-{role.lower()}-registration"
+    sip = text_file(PHONE_SIP)
+    if f"[{prefix}]" in sip:
+        names = re.findall(r"(?m)^endpoint\s*=\s*([A-Za-z0-9_-]+)\s*$", section(sip, prefix))
+        require(len(names) <= 1, "Telefonie-Endpunkt nicht eindeutig.")
+        if names:
+            return names[0]
+    return phone_endpoint(role)
+
+
+def fon_targets(work, text, env):
+    """Vorhandene Vorgaben gehören dem Betreiber, sofern wir sie nicht selbst markiert haben."""
+    data = fon_data(text)
+    rules = data.get("wahlregeln", {})
+    formats = rules.get("sip_zielformate", {})
+    require(isinstance(formats, dict), "Ungültige Tabelle für SIP-Zielformate.")
+    values = formats.copy()
+    marker = re.compile(r"(?m)^# KienzleFax-Automatik ([A-Za-z0-9_-]+)=(e164_plus|national)\n")
+    previous = dict(marker.findall(text))
+    automatic = {}
+    seen = set()
+    for role in phone_roles(env):
+        key = registered_endpoint(role)
+        require(key not in seen, "Mehrere Anschlüsse teilen denselben SIP-Endpunkt.")
+        seen.add(key)
+        if key in values and previous.get(key) != values[key] and not (work / ("format-"+role)).exists():
+            continue
+        value = target_format(env, role)
+        if value:
+            values[key] = value
+            if env.get(format_key(role), "auto") == "auto":
+                automatic[key] = value
+        else:
+            values.pop(key, None)
+    for key in previous.keys() - seen:
+        if previous[key] == values.get(key):
+            del values[key]
+    if formats == values and previous == automatic:
+        return text
+    text = marker.sub("", text)
+    comments = "".join(f"# KienzleFax-Automatik {key}={value}\n" for key, value in automatic.items())
+    table = "wahlregeln.sip_zielformate"
+    if re.search(r"(?m)^\[wahlregeln\.sip_zielformate\][ \t]*$", text):
+        before = section(text, table)
+        after = before
+        for key in formats.keys() | values.keys():
+            if formats.get(key) == values.get(key):
+                continue
+            row = re.compile(r"(?m)^[ \t]*[\"']?"+re.escape(key)+r"[\"']?[ \t]*=.*(?:\n|$)")
+            after = row.sub("", after)
+            if key in values:
+                after = after.rstrip()+"\n"+json.dumps(key)+" = "+json.dumps(values[key])+"\n"
+        after = after.replace("\n", "\n"+comments, 1)
+    else:
+        before = section(text, "wahlregeln")
+        literal = ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in values.items())
+        line = comments+"sip_zielformate = { "+literal+" }"
+        after, count = re.subn(r"(?m)^[ \t]*sip_zielformate[ \t]*=.*$", lambda _: line, before)
+        if not count:
+            after = before.rstrip()+"\n"+line+"\n\n"
+    text = text.replace(before, after, 1)
+    rules["sip_zielformate"] = values
+    require(fon_data(text) == data, "SIP-Zielformate konnten nicht sicher abgeglichen werden.")
+    return text
+
+
+def sync_fon(work, original, old, env, change_main, *, align_targets=True):
     text = original.decode()
-    data = tomllib.loads(text)
+    data = fon_data(text)
     area = str(data.get("wahlregeln", {}).get("ortsvorwahl", ""))
     def canonical(number):
         n = str(number).lstrip("+")
@@ -1382,10 +1565,7 @@ def sync_fon(work, original, old, env, change_main):
             require(canonical(phone.get("mobile", "")) not in numbers, "Rufnummer ist bereits ein externes Telefonziel.")
 
     def update(block, key, value):
-        if isinstance(value, dict):
-            literal = "{ " + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in value.items()) + " }"
-        else:
-            literal = json.dumps(value, ensure_ascii=False)
+        literal = json.dumps(value, ensure_ascii=False)
         row = key + " = " + literal
         return re.sub(r"(?m)^[ \t]*"+key+r"[ \t]*=.*$", lambda _: row, block) if re.search(
             r"(?m)^[ \t]*"+key+r"[ \t]*=", block) else block.rstrip()+"\n"+row+"\n\n"
@@ -1411,18 +1591,6 @@ def sync_fon(work, original, old, env, change_main):
                 "Die KienzleFon-Ausgangsleitung weicht vom KienzleFax-Bestand ab.")
         update_section("asterisk", {"hauptausgang_endpoint": endpoint, "hauptausgang_nummer": sender,
                                     "ausgehend_zaehlt_kanalgrenze": env.get("KFX_PHONE_OUT_COUNTS_PROVIDER_LIMIT", "y") == "y"})
-    # Die vom Installer gesetzten Zielformate ergänzen, individuelle Vorgaben erhalten.
-    formats = data.get("wahlregeln", {}).get("sip_zielformate", {})
-    missing = {}
-    for role in ("IN", "OUT"):
-        name = f"kfx-phone-{role.lower()}-endpoint"
-        key = f"KFX_PHONE_{role}_PROVIDER"
-        if env.get(key) == "voip2gsm" and old.get(key) != "voip2gsm" and name not in formats:
-            missing[name] = "national"
-    if missing and "[wahlregeln.sip_zielformate]" in text:
-        update_section("wahlregeln.sip_zielformate", missing)
-    elif missing:
-        update_section("wahlregeln", {"sip_zielformate": {**formats, **missing}})
     if change_main:
         number = env["KFX_PHONE_IN_SIP_NUMBER"]
         practice = data.get("wahlregeln", {}).get("praxisrufnummer")
@@ -1442,21 +1610,35 @@ def sync_fon(work, original, old, env, change_main):
                           expiration=int(env["KFX_PHONE_IN_SIP_EXPIRATION"]))
             def replace_main(match):
                 block = match[0]
-                if tomllib.loads(block)["telefonie"]["lines"][0]["id"] == "main":
+                if fon_data(block)["telefonie"]["lines"][0]["id"] == "main":
                     for key, value in fields.items():
                         block = update(block, key, value)
                 return block
             text = re.sub(r"(?ms)^\[\[telefonie\.lines\]\]\s*\n.*?(?=^\[|\Z)", replace_main, text)
-            changed = next(item for item in tomllib.loads(text)["telefonie"]["lines"] if item["id"] == "main")
+            changed = next(item for item in fon_data(text)["telefonie"]["lines"] if item["id"] == "main")
             require(changed == {**main[0], **fields}, "KienzleFon-Hauptleitung konnte nicht abgeglichen werden.")
-    tomllib.loads(text)
+    return preview_fon(work, text, env, change_out, align_targets=align_targets)
+
+
+def preview_fon(work, text, env, change_out=False, *, align_targets=True):
+    touched = []
+    if align_targets:
+        touched = [registered_endpoint(role) for role in phone_roles(env)
+                   if target_format(env, role) or (work / ("format-"+role)).exists()]
+        touched.extend(re.findall(r"(?m)^# KienzleFax-Automatik ([A-Za-z0-9_-]+)=", text))
+        text = fon_targets(work, text, env)
+    phones = fon_data(text).get("telefonie", {}).get("phones", [])
+    mobile = any(item.get("kind") == "external" for item in phones)
     test = work / "kienzlefon.toml"
     atomic(test, text.encode())
     python = ROOT / "opt/kienzlefon/venv/bin/python"
+    require(not mobile or not (change_out or touched) or (python.is_file() and FON_PLAN.is_file()),
+            "KienzleFon-Rufplan oder Wahlprüfung fehlt. Mobilziele bleiben unverändert.")
     if python.is_file():
         # Die installierte KienzleFon-Version kennt auch externe Geräte mit
         # eigenen Absendern. Nur deren tatsächlich geänderte Kontexte übernehmen.
-        invoke(python, "-IB", "-c", FON_PREVIEW, test, FON_CONFIG, AST, "y" if change_out else "n")
+        invoke(python, "-IB", "-c", FON_PREVIEW, test, FON_CONFIG, AST, "y" if change_out else "n",
+               *touched)
     return text.encode()
 
 
@@ -1466,7 +1648,8 @@ import re, sys
 from kienzlefon.config import load_config
 draft, original, etc = map(Path, sys.argv[1:4])
 new = load_config(draft)
-if sys.argv[4] == "y":
+change_out = sys.argv[4] == "y"
+if change_out or (sys.argv[5:] and getattr(new, "mobile_extensions", ())):
     from kienzlefon.asterisk import practice_timing, render_extensions, resolve_transfer_features
     before = load_config(original)
     def contexts(config):
@@ -1478,7 +1661,40 @@ if sys.argv[4] == "y":
     if current.keys() != wanted.keys():
         raise ValueError("Unerwartete Änderung der Telefoniekontexte")
     text = (etc / "extensions-kienzlefon.conf").read_text()
+    if getattr(new, "mobile_extensions", ()):
+        from dataclasses import replace
+        from kienzlefon.dialing import decide_number, format_sip_target
+        # Auch nach einer manuellen TOML-Korrektur kann im aktiven Plan noch
+        # das alte Format derselben Mobilnummer stehen. Fremde Ziele ablehnen.
+        key = "[kzf-phone]"
+        blocks = re.findall(r"(?ms)^\[kzf-phone\]\n.*?(?=^\[|\Z)", text)
+        if len(blocks) != 1:
+            raise ValueError("Mobilkontext nicht eindeutig")
+        actual = blocks[0].rstrip()
+        checked = actual
+        def mobile_trunk(context, ext):
+            route, = re.findall(r"(?ms)^exten => "+re.escape(ext)+r",1,.*?(?=^exten => |\Z)", context)
+            endpoint, = re.findall(r"Dial\(PJSIP/\+?[0-9]+@([A-Za-z0-9_-]+),", route)
+            return endpoint
+        for ext in new.mobile_extensions:
+            trunk = mobile_trunk(current[key], ext)
+            if mobile_trunk(wanted[key], ext) not in sys.argv[5:]:
+                continue
+            rules = before.dial_rules
+            decision = decide_number(rules, before.directory.phones[ext].mobile)
+            normal = format_sip_target(rules, decision, trunk)
+            for fmt in ("digits", "national", "e164_plus"):
+                allowed = replace(rules, sip_target_formats={trunk: fmt})
+                other = format_sip_target(allowed, decision, trunk)
+                if "Dial(PJSIP/"+normal+"@"+trunk+"," not in checked:
+                    checked = checked.replace("Dial(PJSIP/"+other+"@"+trunk+",",
+                                              "Dial(PJSIP/"+normal+"@"+trunk+",")
+        if checked != current[key]:
+            raise ValueError("Abweichende Mobilziele oder Rufwege")
+        current[key] = actual
     for key, block in current.items():
+        if not change_out and key != "[kzf-phone]":
+            continue
         if block == wanted[key]:
             continue
         if text.count(block) != 1:
@@ -1546,7 +1762,11 @@ def prepare_numbers(main, work, originals, old, env, changes):
                     "Diese Rufnummer ist bereits einer anderen Eingangsroute zugeordnet.")
             set_text(FAX_PLAN, plan.replace(incoming, kept.replace("\n", "\n"+new, 1), 1))
         if FON_CONFIG in originals:
-            output[FON_CONFIG] = sync_fon(work, originals[FON_CONFIG], old, env, change_main)
+            output[FON_CONFIG] = sync_fon(work, originals[FON_CONFIG], old, env, change_main,
+                                          align_targets="3" in changes)
+            preview = work / FON_PLAN.name
+            if preview.is_file():
+                output[FON_PLAN] = preview.read_bytes()
         elif fon_attached() and "3" in changes:
             raise Problem("KienzleFon-Konfiguration fehlt. Telefonie bleibt unverändert.")
 
@@ -1589,15 +1809,11 @@ def prepare_numbers(main, work, originals, old, env, changes):
                                         "Dial(PJSIP/${EXTEN}@"+endpoint+",120)")
                     text = re.sub(r'(?m)^ same => n,GotoIf\(\$\["[yn]"!="y"\]\?dial\)$',
                                   ' same => n,GotoIf($["'+counts+'"!="y"]?dial)', text)
-                    if not fon_attached() and (old.get("KFX_PHONE_OUT_PROVIDER") == "voip2gsm") != (env["KFX_PHONE_OUT_PROVIDER"] == "voip2gsm"):
-                        text = re.sub(r"(?ms)^; BEGIN voip2gsm\n.*?^; END voip2gsm\n", "", text)
-                        if env["KFX_PHONE_OUT_PROVIDER"] == "voip2gsm":
-                            block = re.search(r"(?ms)^; BEGIN voip2gsm\n.*?^; END voip2gsm\n", script.read_text())
-                            require(block, "Zielnormalisierung für voip2gsm fehlt.")
-                            text = text.replace("[kfx-phone-local]\n", "[kfx-phone-local]\n"+block[0], 1)
                 elif (work / "extensions-kienzlefon.conf").is_file():
                     text = (work / "extensions-kienzlefon.conf").read_text()
                 set_text(path, text)
+        if not fon_attached():
+            set_text(PHONE_PLAN, local_targets(read(PHONE_PLAN), script.read_text(), env))
 
     if "5" in changes:
         size = env["KFX_QUEUE_MAX_WAITING"]
@@ -1616,6 +1832,32 @@ def prepare_numbers(main, work, originals, old, env, changes):
 
 NUMBER_BACKUP = STATE / "rufnummern"
 NUMBER_FILES = (ENV, FAX_SIP, FAX_PLAN, PHONE_SIP, PHONE_PLAN, QUEUE, FON_CONFIG, FON_PLAN)
+
+
+def number_files():
+    originals = {p: p.read_bytes() for p in NUMBER_FILES if p.is_file()}
+    require(all(p.resolve() == p for p in originals), "Verlinkte Konfigurationsdatei. Bitte Bestand prüfen.")
+    return originals
+
+
+def target_changes(work, originals, env, template):
+    output = {}
+    preview = work / FON_PLAN.name
+    preview.unlink(missing_ok=True)
+    if fon_attached():
+        if not any(target_format(env, r) or (work / ("format-"+r)).exists() for r in phone_roles(env)) and (
+                b"# KienzleFax-Automatik " not in originals.get(FON_CONFIG, b"")):
+            return {}
+        if FON_CONFIG not in originals:
+            raise Problem("KienzleFon-Konfiguration fehlt.")
+        output[FON_CONFIG] = preview_fon(work, originals[FON_CONFIG].decode(), env)
+        if preview.is_file():
+            output[FON_PLAN] = preview.read_bytes()
+    else:
+        local = originals.get(PHONE_PLAN, b"").decode()
+        if target_format(env, phone_roles(env)[-1]) or "; BEGIN KFX plus" in local or "; BEGIN voip2gsm" in local:
+            output[PHONE_PLAN] = local_targets(local, template, env).encode()
+    return {path: data for path, data in output.items() if originals.get(path) != data}
 
 
 def expected_registrations(env, features):
@@ -1676,6 +1918,13 @@ def reload_numbers(paths, restart_transport):
             reload("module reload app_queue.so")
     features = roles(ENV)
     check_phone(features)
+    if FON_PLAN in paths and "[kzf-phone]" in text_file(FON_PLAN):
+        mobile = section(FON_PLAN.read_text(), "kzf-phone")
+        targets = re.findall(r"Dial\((PJSIP/\+?[0-9]+@[A-Za-z0-9_-]+),", mobile)
+        if targets:
+            live = invoke("asterisk", "-rx", "dialplan show kzf-phone")
+            require(all(target+"," in live for target in targets),
+                    "Asterisk hat die Mobilziele nicht vollständig geladen.")
     if {FAX_SIP, PHONE_SIP}.intersection(paths):
         verify_registrations(settings(ENV), features)
 
@@ -1725,7 +1974,8 @@ def apply_numbers(output, originals, restart_transport):
         for path, data in output.items():
             if path != ENV:
                 atomic(path, data, attributes=path, changed=True)
-        atomic(ENV, output[ENV])
+        if ENV in output:
+            atomic(ENV, output[ENV])
         reload_numbers(output, restart_transport)
         complete_numbers()
     except (Exception, KeyboardInterrupt) as error:
@@ -1736,8 +1986,7 @@ def apply_numbers(output, originals, restart_transport):
 
 def configure_numbers(main, work, choice, before, action):
     features = active(before)
-    originals = {p: p.read_bytes() for p in NUMBER_FILES if p.is_file()}
-    require(all(p.resolve() == p for p in originals), "Verlinkte Konfigurationsdatei. Bitte Bestand prüfen.")
+    originals = number_files()
     path = work / "options"
     require(path.read_bytes() == originals[ENV], "Die Einstellungen wurden zwischenzeitlich geändert.")
     old = settings(path)
@@ -1746,8 +1995,6 @@ def configure_numbers(main, work, choice, before, action):
         for name in ("pjsip-provider.sh", "extensions.sh", "telefonie-queue.sh"):
             require("# KFX_FAX_LINES=1" in text_file(scripts / name).splitlines(),
                     f"Bitte zuerst {name} auf den Stand des Installers aktualisieren.")
-        require("fax" not in features or old.get("KFX_PROVIDER") != "manual",
-                "Manuell verwaltete Faxtrunks bleiben unverändert.")
     require(not any("KienzleFax Verwaltung" in text_file(p) for p in (FAX_PLAN, PHONE_PLAN)),
             "Bitte pausierte Rufwege vor dem Ändern über die Verwaltung freigeben.")
     changed = set()
@@ -1755,18 +2002,29 @@ def configure_numbers(main, work, choice, before, action):
         if choice == "2":
             edit_fax(work)
         elif choice == "3":
-            edit_phone(work)
+            if edit_phone(work) != "w":
+                changed.add("trunk")
         else:
             edit_queue(path)
         changed.add(choice)
         env = settings(path)
-        if env == old:
+        if env == old and choice != "3":
             print("Keine Änderungen.")
             return
         try:
-            if choice != "5":
-                check_numbers(env)
-            output = prepare_numbers(main, work, originals, old, env, changed)
+            if changed == {"3"} or (choice == "3" and env == old):
+                output = target_changes(work, originals, env, (scripts / "telefonie-queue.sh").read_text())
+                if env != old:
+                    output[ENV] = path.read_bytes()
+            else:
+                if choice != "5":
+                    require("fax" not in features or old.get("KFX_PROVIDER") != "manual",
+                            "Manuell verwaltete Faxtrunks bleiben unverändert.")
+                    check_numbers(env)
+                output = prepare_numbers(main, work, originals, old, env, changed)
+            if not output:
+                print("Keine Änderungen.")
+                return
         except Problem as error:
             print(f"Prüfung fehlgeschlagen. {error}")
             if yes("Eingabe korrigieren?", "j"):
@@ -1788,6 +2046,15 @@ def configure_numbers(main, work, choice, before, action):
                 return f"{line['SIP_NUMBER']} ({line['PROVIDER']}, {line['SIP_DOMAIN']})"
             for role, label in (("IN", "Hauptnummer"), ("OUT", "Ausgang")):
                 print(label, description(old, role), "→", description(env, role))
+            formats = {}
+            if FON_CONFIG in originals:
+                config = output.get(FON_CONFIG, originals[FON_CONFIG])
+                formats = fon_data(config.decode()).get("wahlregeln", {}).get("sip_zielformate", {})
+            for role in phone_roles(env):
+                fmt = formats.get(registered_endpoint(role), target_format(env, role))
+                print("Zielformat", "Hauptleitung" if role == "IN" else "Ausgang", TARGET_FORMATS.get(fmt, "unverändert"))
+            if FON_PLAN in output:
+                print("Der Rufplan von KienzleFon wird neu geladen.")
             if env.get("KFX_PHONE_SEPARATE_OUTBOUND") == "y":
                 counts = env.get("KFX_PHONE_OUT_COUNTS_PROVIDER_LIMIT", "y") == "y"
                 print("Ausgang zählt zur Haupt-Kanalgrenze", "ja" if counts else "nein")
@@ -1813,11 +2080,7 @@ def configure_numbers(main, work, choice, before, action):
         require(installed() == before and roles(path) == features, "Bestand hat sich geändert.")
         check_request(action, None, before)
         # KienzleFon sperrt dieselbe ENV während Änderungen aus seiner Verwaltung.
-        with ENV.open("rb") as source:
-            try:
-                fcntl.flock(source, fcntl.LOCK_NB | fcntl.LOCK_EX)
-            except BlockingIOError as exc:
-                raise Problem("Die Telefoniekonfiguration wird gerade bearbeitet.", 4) from exc
+        with phone_lock():
             apply_numbers(output, originals, restart_transport)
         return
 
@@ -1874,6 +2137,12 @@ def setup(main, action, role, before, contents):
                 mode = "protected"
         phase(main, "collect", work, mode, collect_role)
         features = roles(candidate)
+        if previous is not None and "telefoniebasis" in features and "telefoniebasis" in old:
+            old_values, new_values = settings(ENV), settings(candidate)
+            saved = {format_key(role): old_values[format_key(role)] for role in phone_roles(new_values)
+                     if format_key(role) in old_values and format_key(role) not in new_values}
+            if saved:
+                revise(candidate, saved)
         if access:
             if any(settings(candidate).get(k) != v for k, v in access.items()):
                 revise(candidate, access)
@@ -1911,6 +2180,14 @@ def setup(main, action, role, before, contents):
         require((ENV.read_bytes() if ENV.exists() else None) == previous, "Konfiguration zwischenzeitlich geändert.")
         if mode == "keep-fon" and features == old and installed() == before:
             check_phone(features)
+            with phone_lock():
+                originals = number_files()
+                require(originals[ENV] == previous, "Bestand hat sich geändert.")
+                rules = target_changes(work, originals, settings(ENV), "")
+                if rules:
+                    require(yes("SIP-Zielformate und Mobilziele abgleichen?"), "Abgebrochen.", 2)
+                    apply_numbers(rules, originals, False)
+                    return
             print("Funktionen und KienzleFon-Rufwege unverändert. Keine Dienständerungen erforderlich.")
             return
         if (work / "options.fax").exists():
@@ -2016,16 +2293,24 @@ def run(main, args):
             if planned == "update":
                 check_targets(contents, active(before))
         if action == "pruefen":
+            if planned == "update" and "telefoniebasis" in active(before):
+                _, rules = update_targets(contents)
+                if rules:
+                    print("Das Update gleicht SIP-Zielformate und gegebenenfalls Mobilziele ab.")
             print("KienzleFax-Paket und lokale Voraussetzungen geprüft.")
         elif action == "update":
-            update(contents, before)
+            with phone_lock() if "telefoniebasis" in active(before) else contextlib.nullcontext():
+                update(contents, before)
         else:
             setup(main, action, role, before, contents)
 
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:2] in (["--web-intern"], ["--samba-intern"], ["--samba-pruefen-intern"]):
+        if sys.argv[1:2] == ["--wahl-intern"]:
+            options, plan, script = map(Path, sys.argv[2:])
+            plan.write_text(local_targets(plan.read_text(), script.read_text(), settings(options)))
+        elif sys.argv[1:2] in (["--web-intern"], ["--samba-intern"], ["--samba-pruefen-intern"]):
             install_access(sys.argv[1:])
         elif sys.argv[1:] == ["--paket-intern"]:
             package(Path(__file__).resolve().parent.parent)
