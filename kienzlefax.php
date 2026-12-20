@@ -3,11 +3,13 @@
  * kienzlefax.php
  * Producer Web-UI (sendet NICHT selbst).
  *
- * Version: 3.5.4
+ * Version: 3.5.6
  * Author: Dr. Thomas Kienzle
- * Stand: 2026-12-01
+ * Stand: 2026-12-19
  *
  * Changelog (komplett):
+ * - 3.5.6 (2026-12-19): Optionaler HTTPS-Zugang mit gemeinsamem SMB- und Web-Konto.
+ * - 3.5.5 (2026-12-19): Der Installer bestimmt den Standardabsender für alle Faxe.
  * - 3.5.4 (2026-12-13): Gemeinsamer Versionsstand für Modulschnittstelle 1.
  * - 3.5.3 (2026-12-13): KIM-Versand, TI-Suche, Favoriten, Vorlagen und Einzelberichte.
  * - 3.5.2 (2026-12-01): Der Footer zeigt die gemeinsame KienzleFax-Releaseversion.
@@ -110,6 +112,36 @@
 declare(strict_types=1);
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
+
+// Vor allen Seiten, Downloads, KIM-Aktionen und JSON-Endpunkten prüfen.
+function require_web_access(string $path): void {
+  if (!file_exists($path) && !is_link($path)) return;
+  header('Cache-Control: no-store');
+  $config = is_file($path) && !is_link($path) ? json_decode((string)@file_get_contents($path), true) : null;
+  if (!is_string($config['user'] ?? null) || $config['user'] === '' ||
+      !is_string($config['hash'] ?? null) || $config['hash'] === '' ||
+      !is_string($config['host'] ?? null) || !preg_match('/\A[A-Za-z0-9][A-Za-z0-9.-]*\z/', $config['host'])) {
+    http_response_code(503);
+    exit('Webzugang nicht verfügbar.');
+  }
+  if (!in_array(strtolower($_SERVER['HTTPS'] ?? ''), ['on', '1'], true)) {
+    if (in_array($_SERVER['REQUEST_METHOD'] ?? '', ['GET', 'HEAD'], true)) {
+      header('Location: https://' . $config['host'] . '/kienzlefax.php', true, 303);
+    } else {
+      http_response_code(403);
+    }
+    exit;
+  }
+  $password = $_SERVER['PHP_AUTH_PW'] ?? '';
+  if (!hash_equals($config['user'], $_SERVER['PHP_AUTH_USER'] ?? '') ||
+      $password === '' || strlen($password) > 72 || str_contains($password, "\0") ||
+      !password_verify($password, $config['hash'])) {
+    header('WWW-Authenticate: Basic realm="KienzleFax", charset="UTF-8"');
+    http_response_code(401);
+    exit('Anmeldung erforderlich.');
+  }
+}
+require_web_access('/etc/kienzlefax-webzugang.json');
 mb_internal_encoding('UTF-8');
 
 function source_id_is_valid(string $id): bool {
@@ -254,7 +286,7 @@ $MAX_ARCHIVE_LIST = 25;
 $MAX_INBOX_LIST   = 200;
 
 $APP_TITLE   = 'kienzlefax';
-$APP_VERSION = '3.5.4';
+$APP_VERSION = '3.5.6';
 $APP_AUTHOR  = 'Dr. Thomas Kienzle';
 
 // Audio-Datei (liegt neben dieser PHP)

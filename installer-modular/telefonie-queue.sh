@@ -47,7 +47,7 @@ SIPGATE_OVERFLOW_CHANNEL_LIMIT="${KFX_SIPGATE_OVERFLOW_CHANNEL_LIMIT:-2}"
 SIPGATE_OVERFLOW_DOMAIN="${KFX_SIPGATE_OVERFLOW_DOMAIN:-sipconnect.sipgate.de}"
 SIPGATE_OVERFLOW_IDENTIFY_MATCH="${KFX_SIPGATE_OVERFLOW_IDENTIFY_MATCH:-217.10.68.150}"
 
-mkdir -p "$ASTERISK_ETC"
+if [[ "${1:-}" != --render-provider ]]; then mkdir -p "$ASTERISK_ETC"; fi
 
 backup_file(){
   local file="$1"
@@ -414,6 +414,20 @@ copy_german_prompts(){
   done
   log "[OK] Deutsche Queue-Ansagen geprueft: ${target_dir}"
 }
+
+# KFX_FAX_LINES=1
+# KFX_PHONE_TRUNKS=2
+# Nur die gewählte Leitung vorbereiten. Geräte und Warteschlange bleiben unberührt.
+if [[ "${1:-}" == --render-provider ]]; then
+  [[ $# == 3 && "$2" == /* && -d "$2" && ( "$3" == in || "$3" == out ) ]] || exit 3
+  umask 077
+  PJSIP_TMP="$2/phone-$3.conf"
+  : >"$PJSIP_TMP"
+  role=IN
+  if [[ "$3" == out ]]; then role=OUT; fi
+  append_provider "$role" "kfx-phone-$3" "kfx-phone-$3-endpoint"
+  exit 0
+fi
 
 PJSIP_TMP="$(mktemp)"
 EXTENSIONS_TMP="$(mktemp)"

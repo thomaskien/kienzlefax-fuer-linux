@@ -5,13 +5,33 @@
 set -euo pipefail
 
 ENVFILE="/etc/kienzlefax-installer.env"
+# KFX_FAX_LINES=1
+render=""
+if [[ "${1:-}" == --render ]]; then
+  [[ $# == 3 && "$2" == /* && -f "$2" && "$3" == /* && -d "$3" ]] || exit 3
+  ENVFILE="$2"
+  render="$3"
+  umask 077
+fi
 if [ -f "$ENVFILE" ]; then
   # shellcheck disable=SC1090
   source "$ENVFILE"
 fi
 
 EXT="/etc/asterisk/extensions.conf"
-cp -a "$EXT" "${EXT}.old.kienzlefax.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+if [[ -n "$render" ]]; then EXT="$render/extensions.conf"; fi
+target="$EXT"
+EXT="$(mktemp "${target}.XXXXXX")"
+trap 'rm -f -- "$EXT"' EXIT
+publish(){
+  if [[ -z "$render" && -e "$target" ]]; then
+    cp -a "$target" "${target}.old.kienzlefax.$(date +%Y%m%d-%H%M%S)"
+  fi
+  mv -f -- "$EXT" "$target"
+  trap - EXIT
+  EXT="$target"
+  if [[ -n "$render" ]]; then exit 0; fi
+}
 
 # Install-time values (NO hardcoded personal numbers)
 KFX_FAX_DID="${KFX_FAX_DID:-}"
@@ -143,7 +163,7 @@ ensure_capacity_modules_running(){
   fi
 }
 
-ensure_capacity_modules_running
+if [[ -z "$render" ]]; then ensure_capacity_modules_running; fi
 
 if [[ "$KFX_QUEUE_ONLY" == "y" ]]; then
   cat >"$EXT" <<'EOF'
@@ -155,12 +175,29 @@ clearglobalvars=no
 ; Queue-only: bewusst kein Fax-Dialplan und keine Fax-Nebenstelle.
 #tryinclude "/etc/asterisk/extensions-kfx-telefonie.conf"
 EOF
+  publish
   chmod 0640 "$EXT" || true
   chown root:asterisk "$EXT" 2>/dev/null || true
   asterisk -rx "dialplan reload" >/dev/null 2>&1 || true
   echo "[OK] Queue-only-Dialplan ohne Fax-Nebenstelle geschrieben: $EXT"
   exit 0
 fi
+
+line_count="${KFX_FAX_LINE_COUNT:-1}"
+[[ "$line_count" =~ ^([1-9][0-9]?|100)$ ]] || { echo "Ungültige Zahl der Faxleitungen." >&2; exit 1; }
+sender="${KFX_FAX_DEFAULT:-1}"
+[[ "$sender" =~ ^[1-9][0-9]*$ && "$sender" -le "$line_count" ]] || { echo "Ungültiger Standardabsender." >&2; exit 1; }
+key="KFX_FAX_${sender}_SEND"
+[[ "${!key:-y}" == y ]] || { echo "Versand am Standardabsender ist deaktiviert." >&2; exit 1; }
+send_provider="${KFX_PROVIDER:-}"
+if (( sender > 1 )); then
+  key="KFX_FAX_${sender}_SIP_NUMBER"; KFX_CALLERID_NUM="${!key}"
+  key="KFX_FAX_${sender}_PROVIDER"; send_provider="${!key}"
+  KFX_PJSIP_ENDPOINT="kfx-fax-${sender}-endpoint"
+fi
+[[ "$KFX_CALLERID_NUM" =~ ^[+]?[0-9]+$ && "$KFX_PJSIP_ENDPOINT" =~ ^[A-Za-z0-9_.-]+$ ]] || {
+  echo "Ungueltige Fax-Absendernummer oder PJSIP-Endpoint." >&2; exit 1;
+}
 
 # Write dialplan WITHOUT shell expansion (Asterisk vars must survive)
 cat >"$EXT" <<'EOF'
@@ -355,13 +392,13 @@ exten => s,1,NoOp(kfx_sendfax_hangup | jobid=${ARG1} chan=${CHANNEL(name)} FAXST
 ; =============================================================================
 [kfx-provider-in]
 exten => _+X.,1,Goto(kfx-provider-in,${EXTEN:1},1)
-exten => __KFX_FAX_DID__,1,Goto(fax-in,__KFX_FAX_DID__,1)
-__KFX_PHONE_ROUTE__
+__KFX_INBOUND_ROUTES__
 
 ; =============================================================================
 ; FAX-IN
 ; =============================================================================
 [fax-in]
+__KFX_RECEIVERS__
 exten => __KFX_FAX_DID__,1,NoOp(Inbound Fax)
  same => n,Gosub(kfx_external_capacity,primary-fax,1)
  same => n,GotoIf($["${KFX_CAPACITY_OK}"="1"]?kfx_capacity_ok)
@@ -409,15 +446,9 @@ exten => __KFX_FAX_DID__,1,NoOp(Inbound Fax)
 EOF
 
 # Replace placeholders with install-time values
-if [[ "${KFX_PROVIDER:-}" != "voip2gsm" ]]; then
+if [[ "$send_provider" != "voip2gsm" ]]; then
   sed -i '/^; BEGIN voip2gsm$/,/^; END voip2gsm$/d' "$EXT"
 fi
-if [ -n "${KFX_FAX_DID}" ]; then
-  sed -i "s/__KFX_FAX_DID__/${KFX_FAX_DID}/g" "$EXT"
-else
-  echo "WARN: KFX_FAX_DID ist leer; fax-in exten bleibt Platzhalter." >&2
-fi
-
 if [ -n "${KFX_CALLERID_NUM}" ]; then
   sed -i "s/__KFX_CALLERID_NUM__/${KFX_CALLERID_NUM}/g" "$EXT"
 else
@@ -431,70 +462,66 @@ sed -i "s/__KFX_PROVIDER_PHONE_LIMIT__/${KFX_PROVIDER_PHONE_LIMIT}/g" "$EXT"
 sed -i "s/__KFX_PROVIDER_FAX_LIMIT__/${KFX_PROVIDER_FAX_LIMIT}/g" "$EXT"
 sed -i "s/__KFX_SIPGATE_OVERFLOW_CHANNEL_LIMIT__/${KFX_SIPGATE_OVERFLOW_CHANNEL_LIMIT}/g" "$EXT"
 
-if [[ "$KFX_PHONE_QUEUE_ENABLED" == "y" ]]; then
-  [[ "$KFX_PHONE_IN_DID" =~ ^[0-9]+$ ]] || {
-    echo "ERROR: KFX_PHONE_IN_SIP_NUMBER fehlt oder ist ungueltig." >&2
-    exit 1
-  }
-  [[ "$KFX_PHONE_IN_DID" != "$KFX_FAX_DID" ]] || {
-    echo "ERROR: Telefonie-DID und Fax-DID muessen verschieden sein." >&2
-    exit 1
-  }
-  python3 - "$EXT" "$KFX_PHONE_IN_DID" <<'PY'
+# Zielnummern und Telekom-Contact-Aliase aller Leitungen eindeutig auflösen.
+export KFX_FAX_DID KFX_SIP_NUMBER KFX_PROVIDER KFX_PHONE_QUEUE_ENABLED KFX_PHONE_IN_SIP_NUMBER KFX_PHONE_IN_PROVIDER
+for ((index=1; index<=line_count; index++)); do
+  for field in DID SIP_NUMBER PROVIDER RECEIVE SEND; do
+    export "KFX_FAX_${index}_$field"
+  done
+done
+python3 - "$EXT" "$line_count" <<'PY'
+import os, re, sys
 from pathlib import Path
-import sys
 
 path = Path(sys.argv[1])
-did = sys.argv[2]
-text = path.read_text(encoding="utf-8")
-text = text.replace("__KFX_PHONE_ROUTE__", f"exten => {did},1,Goto(kfx-phone-in,s,1)")
-path.write_text(text, encoding="utf-8")
-PY
-else
-  sed -i 's/__KFX_PHONE_ROUTE__/; Telefoniewarteschlange deaktiviert./g' "$EXT"
-fi
+env = os.environ
+routes, entries, used = [], [], {}
 
-# Beim Update können die gespeicherten DIDs noch mit 0 oder 0049 beginnen.
-# Eine Telekom-Registrierung verwendet im Contact immer die +49-Schreibweise.
-if [[ "${KFX_PROVIDER:-}" == telekom || "${KFX_PHONE_IN_PROVIDER:-}" == telekom ]]; then
-  python3 - "$EXT" "${KFX_PROVIDER:-}" "${KFX_SIP_NUMBER:-}" "$KFX_FAX_DID" \
-    "$KFX_PHONE_QUEUE_ENABLED" "${KFX_PHONE_IN_PROVIDER:-}" "$KFX_PHONE_IN_DID" <<'PY'
-from pathlib import Path
-import sys
-
-file, fax_provider, number, fax, enabled, phone_provider, phone = sys.argv[1:]
-routes = {}
-aliases = []
-for provider, contact, did, target in (
-    (fax_provider, number, fax, f"fax-in,{fax},1"),
-    (phone_provider, phone, phone if enabled == "y" else "", "kfx-phone-in,s,1"),
-):
-    if not did:
-        continue
+def register(did, contact, provider, destination, owner):
+    if not re.fullmatch(r"[0-9]+", did):
+        sys.exit(f"Ungültige Rufnummer für {owner}.")
     names = [did]
     if provider == "telekom":
-        if contact.startswith("0049"):
-            contact = contact[2:]
-        elif contact.startswith("0"):
-            contact = "49" + contact[1:]
-        if not contact.isdigit():
+        contact = contact[2:] if contact.startswith("0049") else "49"+contact[1:] if contact.startswith("0") else contact
+        if not re.fullmatch(r"49[1-9][0-9]+", contact):
             sys.exit("Ungültige Telekom-Rufnummer.")
         if contact != did:
             names.append(contact)
-            aliases.append(f"exten => {contact},1,Goto({target})\n")
     for name in names:
-        if name in routes:
-            sys.exit("Telekom-Ziel ist nicht eindeutig. Fax- und Telefonie-DID prüfen.")
-        routes[name] = target
-path = Path(file)
-marker = "[kfx-provider-in]\n"
-path.write_text(path.read_text().replace(marker, marker + "".join(aliases), 1))
+        key = name[2:] if name.startswith("0049") else "49"+name[1:] if name.startswith("0") and not name.startswith("00") else name
+        if used.setdefault(key, owner) != owner:
+            sys.exit(f"Rufnummer für {owner} ist bereits belegt.")
+        if destination:
+            routes.append(f"exten => {name},1,Goto({destination})")
+
+for index in range(1, int(sys.argv[2])+1):
+    prefix = f"KFX_FAX_{index}_"
+    provider = "KFX_" if index == 1 else prefix
+    did = env.get("KFX_FAX_DID" if index == 1 else prefix+"DID", "")
+    receive = env.get(prefix+"RECEIVE", "y")
+    if receive not in ("y", "n") or env.get(prefix+"SEND", "y") not in ("y", "n"):
+        sys.exit("Ungültige Faxrichtung.")
+    register(did, env.get(provider+"SIP_NUMBER", ""), env.get(provider+"PROVIDER"),
+             f"fax-in,{did},1" if receive == "y" else "", f"Fax {index}")
+    if receive == "y":
+        entries.append(did)
+if env.get("KFX_PHONE_QUEUE_ENABLED") == "y":
+    phone = env.get("KFX_PHONE_IN_SIP_NUMBER", "")
+    register(phone, phone, env.get("KFX_PHONE_IN_PROVIDER"), "kfx-phone-in,s,1", "Telefonie")
+text = path.read_text().replace("__KFX_INBOUND_ROUTES__", "\n".join(routes))
+first = entries[0] if entries else "disabled"
+aliases = [f"exten => {did},1,Goto({first},1)" for did in entries[1:]]
+if not entries:
+    text = text.replace("exten => __KFX_FAX_DID__,1,NoOp(Inbound Fax)", "exten => disabled,1,Hangup(21)")
+path.write_text(text.replace("__KFX_RECEIVERS__", "\n".join(aliases)).replace("__KFX_FAX_DID__", first))
 PY
-fi
 
 printf '\n#tryinclude "/etc/asterisk/extensions-kfx-telefonie.conf"\n' >>"$EXT"
 if [[ "${KFX_KEEP_PHONE:-n}" == y && -s /etc/asterisk/extensions-kienzlefon.conf ]]; then
   printf '\n#tryinclude "/etc/asterisk/extensions-kienzlefon.conf"\n' >>"$EXT"
 fi
 
+publish
+chmod 0640 "$EXT"
+chown root:asterisk "$EXT" 2>/dev/null || true
 asterisk -rx "dialplan reload" || true

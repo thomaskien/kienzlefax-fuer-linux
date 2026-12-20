@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
+# IMMER verwenden wenn die OCR-Dienste für Scans und eingehende Faxe installiert werden.
+# KFX_MANAGED_SHARES=1
 set -euo pipefail
 
-VERSION="1.3"
+VERSION="1.4"
 
 log(){ echo "[$(date -Is)] scan-ocr-install: $*"; }
 
@@ -453,28 +455,20 @@ chmod 0644 "$FAX_UNIT"
 chown root:root "$FAX_UNIT"
 
 SMB="/etc/samba/smb.conf"
-if [ -f "$SMB" ]; then
+# Bei der Gesamtinstallation verwaltet 50-cups-samba alle Freigaben.
+# Ein separater OCR-Lauf darf keine geschützten Ordner wieder öffnen.
+if [[ "${KFX_MANAGED_SHARES:-n}" != y && -f "$SMB" ]] &&
+   ! grep -Fxq '; KienzleFax SMB-Zugang' "$SMB"; then
   backup_file_ts "$SMB"
   python3 - "$SMB" <<'PY'
 from pathlib import Path
+import re
 import sys
 
 path = Path(sys.argv[1])
 text = path.read_text(encoding="utf-8", errors="replace")
-drop = {"scan-to-ocr", "hierhin-scannen-fuer-ocr", "scan-eingang", "fax-eingang"}
+existing = {v.strip().lower() for v in re.findall(r"(?m)^[ \t]*\[([^\]]+)\]", text)}
 out = []
-skip = False
-for line in text.splitlines():
-    stripped = line.strip()
-    if stripped.startswith("[") and stripped.endswith("]"):
-        section = stripped[1:-1].strip()
-        skip = section in drop
-    if not skip:
-        out.append(line)
-
-while out and out[-1].strip() == "":
-    out.pop()
-
 out.append("")
 out.append("[hierhin-scannen-fuer-ocr]")
 out.append("   path = /srv/scan/eingang")
@@ -508,16 +502,19 @@ out.append("   directory mask = 0777")
 out.append("   force user = nobody")
 out.append("   force group = nogroup")
 out.append("")
-path.write_text("\n".join(out), encoding="utf-8")
+for block in re.split(r"(?m)(?=^\[)", "\n".join(out)):
+    if block.strip() and block.splitlines()[0][1:-1] not in existing:
+        text = text.rstrip()+"\n\n"+block
+path.write_text(text, encoding="utf-8")
 PY
 fi
 
-testparm -s >/dev/null 2>&1 || log "WARN: testparm meldet Probleme; bitte Samba-Konfiguration pruefen."
+testparm -s >/dev/null 2>&1
 systemctl daemon-reload
 systemctl enable --now scan-ocr.service
 systemctl restart scan-ocr.service || true
 systemctl enable --now scan-ocr-fax.service
 systemctl restart scan-ocr-fax.service || true
-systemctl restart smbd nmbd || true
+if [[ "${KFX_MANAGED_SHARES:-n}" != y ]]; then systemctl restart smbd nmbd; fi
 
 log "[OK] Scan-OCR bereit: \\\\$(hostname)\\hierhin-scannen-fuer-ocr -> \\\\$(hostname)\\scan-eingang; Fax-OCR -> \\\\$(hostname)\\fax-eingang"

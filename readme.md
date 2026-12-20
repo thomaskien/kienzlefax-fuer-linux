@@ -2,7 +2,7 @@
 
 **Faxserver und optionale Asterisk-Telefoniewarteschlange für Arztpraxen und andere kleine Einrichtungen**
 
-**Installer und Weboberfläche** 3.5.4 · **Zielsystem** Debian Linux · **Telefonie** Asterisk/PJSIP
+**Installer und Weboberfläche** 3.5.6 · **Zielsystem** Debian Linux · **Telefonie** Asterisk/PJSIP
 
 [Changelog](CHANGELOG.md) · [Veröffentlichte Installationspakete auf GitHub](https://github.com/thomaskien/kienzlefax-fuer-linux/releases)
 
@@ -39,7 +39,95 @@ erhalten; neue Passwörter werden nur nach expliziter Rückfrage erzeugt.
 Für 1&1 stehen getrennte UDP- und TLS-Templates zur Verfügung. Bei aktivierter Telefoniewarteschlange
 kann außerdem ein separater WireGuard-Telefonie-Installer für die Ausführung im Anschluss gewählt werden.
 
+### Rufnummern und Zugriffsschutz ab 3.5.6
+
+Eine Anlage mit 3.5.4 oder 3.5.5 zuerst mit dem lokalen Paket 3.5.6 aktualisieren.
+Anschließend im Universalinstaller **Kienzlefax / KIM → Konfigurieren**
+wählen oder im entpackten KienzleFax-Verzeichnis die beiden Schritte einzeln ausführen.
+
+```bash
+bash ./kienzlefax-installer.sh --update
+bash ./kienzlefax-installer.sh --konfigurieren
+```
+
+Bei bereits installiertem 3.5.6 genügt der zweite Aufruf. Das Fachmenü
+erscheint auch beim direkten Start auf einer eingerichteten Anlage.
+Die verfügbaren Punkte hängen von den installierten Funktionen ab.
+
+| Auswahl | Funktion |
+|---|---|
+| 1 | Vollständige Konfiguration und Betriebsartwahl |
+| 2 | Faxnummern hinzufügen, bearbeiten, entfernen und Standardabsender festlegen |
+| 3 | Telefonie-Anschlüsse konfigurieren |
+| 4 | KIM einrichten, bearbeiten oder mit ausdrücklicher Bestätigung deaktivieren |
+| 5 | Maximale Zahl wartender Anrufer in der Praxisqueue ändern |
+| 6 | SMB- und Web-Passwortschutz konfigurieren |
+| 0 | Zurück ohne Änderungen |
+
+**Fax- und Telefonie-Hauptnummer zusammen ändern.** Unter **2** mit **B**
+Leitung **1** bearbeiten. Mit **W** zur Übersicht wechseln, dort **3** wählen
+und mit **H** die Hauptnummer ändern. Erst **J** übernimmt beide Änderungen.
+KIM bleibt dabei unverändert. Eine separate Telefonie-Ausgangsleitung,
+Nebenstellen und KienzleFon-Direktwahlen bleiben erhalten. Zum Abgleich mit
+der KienzleFon-Konfiguration wird Python ab 3.11 benötigt.
+
+**Separate Ausgangsleitung.** Unter **3 → A** einen eigenen Provider,
+die Rufnummer und die SIP-Anmeldedaten für ausgehende Telefonate festlegen.
+Ist ein Ausgang eingerichtet, bearbeitet **A** genau diesen Anschluss.
+Standardmäßig zählen die Gespräche zur Haupt-Kanalgrenze. Eine Ausnahme
+erfordert eine zusätzliche Bestätigung. **3 → E** entfernt den separaten
+Ausgang nach Bestätigung. Anschließend nutzt die Anlage wieder die Hauptleitung.
+**3 → H** ändert nur den Hauptanschluss, wenn der separate Ausgang eingerichtet ist.
+Nach dem Wechsel bei einem Testanruf die übermittelte Nummer kontrollieren.
+
+**Zugriffsschutz.** Bei der ersten Einrichtung von Fax oder KIM fragt der
+Installer nach dem optionalen Passwortschutz. Später öffnet **6** denselben
+Dialog. SMB und Web lassen sich unabhängig schalten. Wird beides aktiviert,
+gelten derselbe Benutzername und dasselbe Passwort. Änderungen betreffen beide
+aktiven Zugänge. Ein reines Update aktiviert keinen Schutz.
+
+Für den Benutzernamen einen freien Namen mit bis zu 31 Kleinbuchstaben, Ziffern,
+Bindestrichen oder Unterstrichen wählen. Das erste Zeichen muss ein Buchstabe sein.
+Das Passwort zweimal verdeckt eingeben. Es darf bis zu 72 UTF-8-Byte enthalten,
+ohne Leerzeichen am Rand oder Steuerzeichen. Bei einem Wechsel auf den Clients
+gespeicherte Zugangsdaten aktualisieren. Ein Neustart des SMB-Dienstes kann
+bestehende Verbindungen trennen.
+
+Die Zugangsdaten stehen in `/etc/kienzlefax-installer.env` mit Modus `0600`.
+Die Weboberfläche liest nur Benutzername, Passwort-Hash und Hostname aus
+`/etc/kienzlefax-webzugang.json`. Zum Anmelden `https://HOSTNAME/kienzlefax.php`
+aufrufen. Die Anmeldung gilt auch für Downloads, KIM und Statusabfragen.
+Die Webports 80 und 443 dürfen nicht ins Internet weitergeleitet werden.
+Bei einer Unterbrechung der Umstellung über Punkt 6 den lokalen Installer
+erneut mit `--konfigurieren` starten. Bis zur erfolgreichen Rücknahme die
+Sicherung in `/var/lib/kienzlefax-installer/zugriff` aufbewahren.
+
+**Weitere Faxnummern.** Die bisherige Faxnummer wird als Leitung 1 übernommen.
+Der Installer verwaltet bis zu 100 Leitungen. Mit **H** einen eigenen
+SIP-Zugang hinzufügen. Eingangsnummer, Empfang und
+Versand je Leitung festlegen. Mit **S** eine sendefähige Leitung als
+Standardabsender wählen. Die Weboberfläche bietet keine Absenderwahl pro Fax.
+Alle Leitungen teilen sich Faxeingang, OCR und Kanalgrenzen. **E** entfernt
+eine Leitung. Die letzte Faxleitung und mindestens eine sendefähige Leitung
+müssen erhalten bleiben. Manuell gepflegte Trunks separat verwalten.
+
+**Übernahme und Prüfung.** Der Installer prüft Überschneidungen. Bei belegten
+Kanälen bricht er mit Code 4 ab. Dann den Aufruf wiederholen. Er lädt die
+betroffenen Asterisk-Konfigurationen neu und prüft nach SIP-Änderungen die
+Registrierungen. Ein erstmals benötigter TLS-Transport erfordert einen
+angekündigten Neustart. Bei einer Unterbrechung die Sicherung unter
+`/var/lib/kienzlefax-installer/rufnummern` erhalten und den lokalen
+Modulinstaller mit `--konfigurieren` erneut starten. Code 5 bestätigt die
+Rücknahme. Bei Code 6 die Sicherung und den Anlagenzustand prüfen.
+Anschließend jede aktive Empfangsnummer anfaxen, ein Testfax ohne Patientendaten
+versenden und die Absendernummer beim Empfänger prüfen. Nach einem Wechsel der
+Telefonie-Hauptnummer auch die Praxisqueue und eine Direktwahl anrufen.
+
 ### KIM einrichten und testen
+
+„Vollständiges Kienzlefax“ bietet KIM bei der ersten Einrichtung optional an.
+Vorhandenes KIM bleibt mit seinen Einstellungen und Zertifikatsbindungen erhalten.
+Für Änderungen und Zertifikatswechsel im Fachmenü **4** wählen.
 
 Für die Installation das lokale Paket wie unten beschrieben verwenden. Der
 Hauptinstaller fragt nach Absenderadresse, SMTP-Server, Port, vollständigem
@@ -184,7 +272,7 @@ Sicherung aufbewahren und die Anlage vor weiteren Änderungen prüfen.
 | 2 | Abbruch |
 | 3 | Voraussetzungen fehlen oder Bestand unklar |
 | 4 | Vorübergehend belegt |
-| 5 | Bisheriger Programmstand und Dienstzustände wiederhergestellt |
+| 5 | Bisherigen Programmstand und Dienstzustände oder vorherige Rufnummernkonfiguration wiederhergestellt |
 | 6 | Wiederherstellung ausstehend oder manueller Eingriff erforderlich |
 
 ### Lokales Paket mit Menüwahl oder Kombi-Installation
@@ -192,7 +280,7 @@ Sicherung aufbewahren und die Anlage vor weiteren Änderungen prüfen.
 Im Kienzlefax-Arbeitsverzeichnis auf macOS oder Linux packen.
 
 ```bash
-bash scripts/pack.sh --output /absoluter/pfad/kienzlefax-3.5.4.tar.gz
+bash scripts/pack.sh --output /absoluter/pfad/kienzlefax-3.5.6.tar.gz
 ```
 
 Die Positivliste `installer-modular/package-files.txt` legt den Archivinhalt fest.
@@ -201,15 +289,15 @@ Dateien direkt aus dem Arbeitsverzeichnis und erfasst damit auch uncommittete un
 noch ungetrackte Änderungen.
 
 Auf dem Debian-Zielsystem in ein leeres Verzeichnis entpacken und den Installer
-als `root` starten. Für das Installationspaket 3.5.4 gilt folgender Aufruf.
+als `root` starten. Für das Installationspaket 3.5.6 gilt folgender Aufruf.
 
 ```bash
 mkdir -p /opt/kombi
-tar -xzf /absoluter/pfad/kienzlefax-3.5.4.tar.gz -C /opt/kombi
+tar -xzf /absoluter/pfad/kienzlefax-3.5.6.tar.gz -C /opt/kombi
 bash /opt/kombi/kienzlefax/kienzlefax-installer.sh
 ```
 
-Beim Einzelstart erscheint zuerst die Betriebsartwahl. `1` wählt **Vollständiges
+Bei einer Neuinstallation im Einzelstart erscheint zuerst die Betriebsartwahl. `1` wählt **Vollständiges
 Kienzlefax**, `2` wählt **Nur Telefoniewarteschlange**, `3` **Nur KIM**,
 `4` **Fax und KIM** und `5` **KIM und Telefoniewarteschlange**. Enter übernimmt die
 gespeicherte Betriebsart, auf einem neuen System die Vollinstallation. Bei den
@@ -559,16 +647,21 @@ Damit CUPS (`lp`), Apache (`www-data`) und Worker (`faxworker`) zuverlässig arb
 
 ---
 
-## 12) Samba-Shares (Konzept)
-### Guest/Everyone (bewusst write)
-- `[pdf-zu-fax]` → `/srv/kienzlefax/pdf-zu-fax`
-- `[sendefehler]` → `/srv/kienzlefax/sendefehler`
+## 12) Samba-Freigaben
 
-### Admin-only
-- `[sendeberichte]` → `/srv/kienzlefax/sendeberichte`
-- `[webroot]` → `/var/www/html/webroot`
+Der optionale gemeinsame Schutz erfasst die bisherigen Gastordner
+`pdf-zu-fax`, `pdf-zu-kim` einschließlich nummerierter Varianten,
+`fax-eingang`, `hierhin-scannen-fuer-ocr`, `scan-eingang`,
+`sendefehler-eingang` und `sendefehler-berichte`. Bei aktiviertem Schutz
+entfällt dort der Gastzugriff. Schreib- und Leserechte bleiben erhalten.
+Das SMB-Konto erhält keine Anmeldeshell und keine Administratorrechte.
+Beim Entfernen der SMB-Anmeldung bleibt das gesperrte lokale Systemkonto bestehen.
 
-Drucker-Freigabe (SMB) erfolgt separat; im Setup werden CUPS-Queues bereitgestellt.
+Bereits einzeln geschützte Ordner behalten ihre eigenen Regeln.
+`sendeberichte` bleibt ausschließlich für `admin` zugänglich.
+Der optionale Installationsbericht mit Klartextpasswörtern liegt weiterhin in
+`fax-eingang`. Nach dem Sichern der Zugangsdaten den Bericht dort löschen.
+Die Samba-Druckerfreigabe und CUPS bleiben vom Ordnerschutz unabhängig.
 
 ---
 

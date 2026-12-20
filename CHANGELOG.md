@@ -1,5 +1,20 @@
 # KienzleFax – Changelog
 
+## 3.5.6 · 19. Dezember 2026
+
+- **Telefonie-Anschlüsse.** Unter Punkt 3 lässt sich eine separate Ausgangsleitung mit Rufnummer, Provider und SIP-Zugang einrichten, ändern oder entfernen. Nach dem Entfernen übernimmt die Hauptleitung wieder ausgehende Gespräche. Eine reine Änderung der Hauptnummer lässt den separaten Ausgang bestehen.
+- **KienzleFon.** Die Telefoniekonfiguration und der Asterisk-Rufplan werden gemeinsam aktualisiert. Nebenstellen, Direktwahlen, Rufverteilung und KIM bleiben erhalten.
+- **SMB und Web.** Bei der Ersteinrichtung und über Punkt 6 lassen sich die bisherigen SMB-Gastordner und die Weboberfläche unabhängig schützen. Beide verwenden dasselbe Konto. Benutzername und Passwort lassen sich nachträglich ändern. Die Webanmeldung läuft über HTTPS.
+- **Getrennte Freigaben.** Individuell geschützte Ordner bleiben separat. `sendeberichte` bleibt auf `admin` beschränkt. Der optionale Installationsbericht bleibt in `fax-eingang`. Drucker behalten ihre bisherigen Einstellungen.
+- **Prüfung und Rücknahme.** Der Installer prüft die Freigaben mit und ohne Anmeldung. Scheitert eine Änderung über Punkt 6, stellt er die vorherigen Zugangseinstellungen wieder her. Ein reines Softwareupdate ändert die Zugangseinstellungen nicht.
+
+## 3.5.5 · 19. Dezember 2026
+
+- **Faxnummern verwalten.** Die vorhandene Faxnummer wird als erste Leitung übernommen. Weitere Leitungen erhalten eigene SIP-Zugänge und Provider. Empfang und Versand sind je Nummer getrennt schaltbar. Alle nutzen denselben Faxeingang und dieselben Kanalgrenzen. Ein Standardabsender gilt für alle Versandwege.
+- **Hauptnummern ändern.** Fax und Telefonie lassen sich im Fachmenü gemeinsam ändern, auch mit KienzleFon. Die separate Ausgangsleitung, Nebenstellen, Direktwahlen und Rufverteilung bleiben erhalten. Die maximale Zahl wartender Anrufer lässt sich getrennt anpassen.
+- **KIM beibehalten.** „Vollständiges Kienzlefax“ übernimmt vorhandenes KIM samt Zugangsdaten und Zertifikatsbindungen. Bei der Ersteinrichtung ist KIM optional. Das Abschalten erfordert eine ausdrückliche Bestätigung.
+- **Übernahme prüfen.** Vor dem Speichern prüft der Installer die Rufnummern und zeigt die geplanten Änderungen an. Bei belegten Kanälen verschiebt er die Übernahme. Schlägt die Aktivierung fehl, versucht er, die gesicherten Dateien und Rufwege wiederherzustellen.
+
 ## 3.5.4 · 15. Dezember 2026
 
 Seit dem letzten GitHub-Release 3.5.2 sind der KIM-Versand, die Telekom-SIP-Vorlage und die gemeinsame Modulschnittstelle hinzugekommen. Die Änderungen aus dem lokalen Zwischenstand 3.5.3 sind in diesem Paket enthalten.

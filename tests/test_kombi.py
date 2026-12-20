@@ -28,7 +28,7 @@ PHONE_ANSWERS = [
 FAX_ANSWERS = [
     "fax-test", "", "", "1001", "", "test", "test",
     "", "", "", "",                # Registrar, Proxy, Identify, Expiration
-    "y", "", "", "1", "1",         # Adminpasswort, DID, Kopfzeile, Drucker, Drop-ins
+    "y", "", "n", "", "1", "1",    # Adminpasswort, DID, weitere Faxnummern, Kopfzeile, Drucker, Drop-ins
     "", "", "",                    # SIP und RTP
 ]
 
@@ -385,7 +385,7 @@ esac
             .replace("0, grp.getgrnam(group).gr_gid", "os.getuid(), os.getgid()"))
         service = self.package / MOD / "kienzlekim.py"
         service.write_text(service.read_text().replace('"/var/lib/', f'"{self.host}/var/lib/'))
-        result = self.shell(self.package / "kienzlefax-installer.sh", answers=["3", *kim, "kim-test"])
+        result = self.shell(self.package / "kienzlefax-installer.sh", answers=["3", *kim, "kim-test", "n"])
         self.assertNotIn(kim[6], result)
         self.assertEqual(self.envfile.stat().st_mode & 0o777, 0o600)
         self.assertIn("KFX_FAX_ENABLED=n", self.envfile.read_text())
@@ -427,14 +427,14 @@ esac
                                     "_", self.envfile), kim[6])
         self.envfile.write_text(before.replace("b"*64, "c"*64))
         changed = self.envfile.read_bytes()
-        denied = self.shell(self.package / MAIN, answers=["", "n", "n"], success=False)
+        denied = self.shell(self.package / MAIN, answers=["4", *([""] * 9), "n"], success=False)
         self.assertIn("LDAPS-Zertifikat abgelehnt", denied)
         self.assertEqual(changed, self.envfile.read_bytes())
 
     def test_fax_kim_with_and_without_fon(self):
         kim = self.prepare_kim()
         self.shell(self.package / MAIN, "--rollenplan", "fax-kim-fon", answers=[
-            "n", *kim, *FAX_ANSWERS, *PHONE_ANSWERS, "n", "y", "n", ""])
+            "n", *kim, *FAX_ANSWERS, *PHONE_ANSWERS, "n", "y", "n", "", "n"])
         etc = self.host / "etc/asterisk"
         self.assertIn("[praxis]", (etc / "queues-kfx.conf").read_text())
         self.assertIn("[fax-out]", (etc / "extensions.conf").read_text())
@@ -448,7 +448,7 @@ esac
     def test_kim_fon_and_telekom(self):
         kim = self.prepare_kim()
         answers = ["n", *kim, "queue-test", "", "", "", "", "", "", "", "1", "n",
-                   "telekom", "+49305550101", "", "", "", "", "", "n", "n", "n", "y", ""]
+                   "telekom", "+49305550101", "", "", "", "", "", "n", "n", "n", "y", "", "n"]
         self.shell(self.package / MAIN, "--rollenplan", "kim-fon", answers=answers)
         trace = self.trace.read_text()
         self.assertIn("make install", trace)
@@ -469,7 +469,7 @@ esac
         fax = ["fax-test", "2", "", "0049305550101", "ALIAS@EXAMPLE.INVALID", "test", "test",
                *FAX_ANSWERS[7:]]
         fax[12] = "0305550101"
-        self.shell(self.package / MAIN, answers=["1", *fax, "n", "", "", "", "", "n", "y", "n", ""])
+        self.shell(self.package / MAIN, answers=["1", "n", *fax, "n", "", "", "", "", "n", "y", "n", "", "n"])
         config = self.host / "etc/asterisk/pjsip.conf"
         self.assertIn("exten => 49305550101,1,Goto(fax-in,0305550101,1)",
                       (config.parent / "extensions.conf").read_text())
@@ -482,7 +482,7 @@ esac
         book = self.host / "srv/kienzlefax/phonebook.sqlite"
         book.write_bytes(b"test history")
         kim[1] = "1"
-        self.shell(self.package / MAIN, answers=["4", "n", *kim, "n", "y", "n"])
+        self.shell(self.package / MAIN, answers=["1", "4", "n", *kim, "n", "y", "n"])
         self.assertEqual(before, config.read_text())
         self.assertEqual(book.read_bytes(), b"test history")
         sources = json.loads((book.parent / "config/sources.json").read_text())["sources"]
@@ -504,9 +504,9 @@ esac
         fax = FAX_ANSWERS.copy()
         fax[1:3] = ["5", "pbx.example.test"]
         output = self.shell(self.package / "kienzlefax-installer.sh", answers=[
-            "y", "02", "1", *fax,  # vollständiges Kienzlefax
+            "y", "02", "1", "n", *fax,  # vollständiges Kienzlefax
             "n", "", "", "", "",                  # ohne Telefoniequeue
-            "n", "y", "n", "",                    # menuselect, Build, Bericht, Git-Ref
+            "n", "y", "n", "", "n",               # menuselect, Build, Bericht, Git-Ref, Schutz
         ])
         self.assertIn("1  Vollständiges Kienzlefax", output)
         self.assertIn("2  Nur Telefoniewarteschlange", output)
@@ -564,7 +564,7 @@ esac
         self.assertNotIn("[fax-out]", (etc / "extensions.conf").read_text())
         self.assertEqual((self.web / "kienzlefax.php").read_text(), self.old_web)
         # Bei einer Wiederholung mit gespeicherten Optionen Queue-only übernehmen.
-        self.shell(self.package / MAIN, answers=["", "n", "n", "n", "y"])
+        self.shell(self.package / MAIN, answers=["1", "", "n", "n", "n", "y"])
         self.assertIn("KFX_QUEUE_ONLY=y", self.envfile.read_text())
         self.env["TEST_OMIT_MODULE"] = "res_fax_spandsp"
         self.trace.unlink()
@@ -616,7 +616,7 @@ esac
             if role == "fax":
                 fax[2] = "192.0.2.44"
             answers += [*fax, *(PHONE_ANSWERS if phone else [""] * 4),
-                        "n", "y", "n", ""]
+                        "n", "y", "n", "", "n"]
         if role in ("fax", "fon"):
             answers.append("j")  # Wechsel von der jeweils anderen Betriebsart bestätigen
         output = self.run_role(role, answers)
@@ -719,10 +719,10 @@ echo "$*" >>"$TEST_BLOCKED"; exit 90''')
         bootstrap = self.cwd / "kienzlefax-installer.sh"
         shutil.copyfile(self.package / bootstrap.name, bootstrap)
         answers = [
-            "1", *FAX_ANSWERS,  # Vollinstallation
+            "1", "n", *FAX_ANSWERS,  # Vollinstallation
             "n", "", "", "", "",                    # Telefonie aus, Kanalgrenzen
             *([""] * 9),                             # Cache und vorhandene PHP behalten
-            "n", "y", "n", "",                      # Build, Bericht, Git-Ref
+            "n", "y", "n", "", "n",                 # Build, Bericht, Git-Ref, Schutz
         ]
         write(self.web / "kienzlefax.php", "<?php\n$APP_VERSION = '3.5.2';\n")
         self.assertIn("andere Version", self.shell(bootstrap, answers=answers, success=False))
@@ -808,13 +808,13 @@ echo "$*" >> "$TEST_BLOCKED"; exit 90''')
         fax = inputs(fax_provider, "fax", fax_did)
         phone = inputs(phone_provider, "phone", phone_did)
         run_options = ["", "", "", "n", *([""] * 6), "n", "y", "n"]
-        answers = ["1", "fax-test", fax[0], "", *fax[1:], "y", "", "", "1", "1",
+        answers = ["1", "n", "fax-test", fax[0], "", *fax[1:], "y", "", "n", "", "1", "1",
                    "", "", "", "y", "", "", "", "", "1", "n", *phone]
         if separate_provider:
             answers += ["y", *inputs(separate_provider, "out", out_did), "y"]
         else:
             answers += ["n"]
-        output = self.shell(self.standalone, answers=[*answers, "n", *run_options, ""])
+        output = self.shell(self.standalone, answers=[*answers, "n", *run_options, "", "n"])
         self.assertNotIn(secret, output)
         self.assertEqual(self.envfile.stat().st_mode & 0o777, 0o600)
         self.assertIn(f'KFX_PHONE_IN_PROVIDER="{phone_provider}"', self.envfile.read_text())
@@ -859,11 +859,11 @@ echo "$*" >> "$TEST_BLOCKED"; exit 90''')
         if separate_provider:
             stale = self.cache / "telefonie-queue.sh"
             stale.write_text("# alter Cache ohne Providerprofile\nexit 91\n")
-            output = self.shell(self.standalone, answers=["", "n", *run_options], success=False)
+            output = self.shell(self.standalone, answers=["1", "", "n", *run_options], success=False)
             self.assertIn("Modulcache: telefonie-queue.sh", output)
             self.assertNotIn("Module ausführen", output)
         # Regulärer Updatepfad mit separat bestätigtem Austausch der drei Generatoren.
-        self.shell(self.standalone, answers=["", "n", "y", "y", "y", *run_options[3:]])
+        self.shell(self.standalone, answers=["1", "", "n", "y", "y", "y", *run_options[3:]])
         for path, data in generated.items():
             self.assertEqual(path.read_bytes(), data, path.name)
         # Alle Providerwerte beim erneuten Durchlaufen des Dialogs übernehmen.
@@ -885,7 +885,7 @@ echo "$*" >> "$TEST_BLOCKED"; exit 90''')
         reset += [""]                         # Wahl der Ausgangsleitung beibehalten
         if separate_provider:
             reset += [""] * (9 + (2 if separate_provider == "fonial" else 0))  # Phone-OUT und Kanalzählung
-        output = self.shell(self.standalone, answers=[*reset, "", "", *run_options, ""])
+        output = self.shell(self.standalone, answers=["1", *reset, "", "", *run_options, ""])
         self.assertNotIn(secret, output)
         for path, data in generated.items():
             self.assertEqual(path.read_bytes(), data, path.name)
@@ -922,7 +922,7 @@ echo "$*" >> "$TEST_BLOCKED"; exit 90''')
               "KFX_PHONE_IN_PROVIDER=\nKFX_PHONE_IN_SIP_DOMAIN=\nKFX_PHONE_IN_SIP_EXPIRATION=\n"
               "KFX_PHONE_ENDPOINT_201_PASSWORD=test-bestand\n")
         self.shell(self.package / MAIN, "--kombi", answers=[
-            "y", "n", *FAX_ANSWERS, *PHONE_ANSWERS, "n", "n", "y", "n", "",
+            "y", "n", *FAX_ANSWERS, *PHONE_ANSWERS, "n", "n", "y", "n", "", "n",
         ])
         settings = self.envfile.read_text()
         for setting in ("KFX_QUEUE_ONLY=n", "KFX_PHONE_QUEUE_ENABLED=y", 'KFX_PHONE_ENDPOINT_201_PASSWORD="test-bestand"'):
@@ -968,7 +968,7 @@ echo "$*" >> "$TEST_BLOCKED"; exit 90''')
             shutil.copyfile(self.package / MOD / name, self.cache / name)
         (self.package / MANIFEST).unlink()
         self.trace.unlink()
-        self.shell(self.standalone, answers=["", "n", "", "", "", "n", "n", "y", "j"])
+        self.shell(self.standalone, answers=["1", "", "n", "", "", "", "n", "n", "y", "j"])
         self.assertNotIn("40-web-ssl.sh", self.trace.read_text())
         self.assertNotIn("90-worker-unit.sh", self.trace.read_text())
         self.assertNotIn("[fax-out]", (etc / "extensions.conf").read_text())

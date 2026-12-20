@@ -5,6 +5,14 @@
 set -euo pipefail
 
 ENVFILE="/etc/kienzlefax-installer.env"
+# KFX_FAX_LINES=1
+render=""
+if [[ "${1:-}" == --render ]]; then
+  [[ $# == 3 && "$2" == /* && -f "$2" && "$3" == /* && -d "$3" ]] || exit 3
+  ENVFILE="$2"
+  render="$3"
+  umask 077
+fi
 if [ -f "$ENVFILE" ]; then
   # shellcheck disable=SC1090
   source "$ENVFILE"
@@ -19,6 +27,14 @@ if [[ "${KFX_PROVIDER:-1und1}" == "1und1-tls" ]] \
   KFX_1UND1_TLS_REQUIRED="y"
 fi
 
+line_count="${KFX_FAX_LINE_COUNT:-1}"
+[[ "$line_count" =~ ^([1-9][0-9]?|100)$ ]] || { echo "Ungültige Zahl der Faxleitungen." >&2; exit 1; }
+if [[ "${KFX_QUEUE_ONLY:-n}" != y ]]; then
+  for ((i=2; i<=line_count; i++)); do
+    key="KFX_FAX_${i}_PROVIDER"
+    if [[ "${!key:-}" == 1und1-tls ]]; then KFX_1UND1_TLS_REQUIRED=y; fi
+  done
+fi
 ONEUNDONE_TLS_TRANSPORT_BLOCK=""
 if [[ "$KFX_1UND1_TLS_REQUIRED" == "y" ]]; then
   [[ -r /etc/ssl/certs/ca-certificates.crt ]] || {
@@ -173,6 +189,10 @@ EOF
 EOF
   } >"$TMP"
 
+  if [[ -n "$render" ]]; then
+    cat "$TMP" >"$render/pjsip.conf"
+    exit 0
+  fi
   if [[ ! -f "$PJSIP" ]] || ! cmp -s "$TMP" "$PJSIP"; then
     cp -a "$PJSIP" "${PJSIP}.old.kienzlefax.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
     mv -f "$TMP" "$PJSIP"
@@ -194,6 +214,7 @@ fi
 
 KFX_PROVIDER="${KFX_PROVIDER:-1und1}"
 if [[ "$KFX_PROVIDER" == "manual" ]]; then
+  [[ -z "$render" && "$line_count" == 1 ]] || { echo "Manuelle Faxtrunks bitte separat verwalten." >&2; exit 3; }
   MANUAL_PJSIP="/etc/asterisk/pjsip.conf"
   MANUAL_RESTART_REQUIRED="n"
   echo "[INFO] Provider steht auf manuell; pjsip.conf wird nicht automatisch geschrieben."
@@ -222,244 +243,177 @@ if [[ "$KFX_PROVIDER" == "manual" ]]; then
   exit 0
 fi
 
-PJSIP_USER="${PJSIP_USER:-${KFX_SIP_USER:-${KFX_SIP_NUMBER:-}}}"
-PJSIP_PASS="${PJSIP_PASS:-${KFX_SIP_PASSWORD:-}}"
 SIP_BIND_PORT="${SIP_BIND_PORT:-${PJSIP_PORT:-${PJSIP_BIND_PORT:-${KFX_SIP_BIND_PORT:-5070}}}}"
-PJSIP_EXPIRATION="${PJSIP_EXPIRATION:-${KFX_SIP_EXPIRATION:-300}}"
 PUBLIC_FQDN="${PUBLIC_FQDN:-${KFX_PUBLIC_FQDN:-}}"
-
-PROVIDER_LABEL="${KFX_PROVIDER_LABEL:-$KFX_PROVIDER}"
-PROVIDER_DOMAIN="${KFX_SIP_DOMAIN:-}"
-PJSIP_OUTBOUND_PROXY="${PJSIP_OUTBOUND_PROXY:-${KFX_SIP_OUTBOUND_PROXY:-}}"
-PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH:-}}"
-PROVIDER_TRANSPORT="transport-udp"
-PJSIP_SERVER_URI=""
-PJSIP_AOR_CONTACT=""
-ENDPOINT_MEDIA_SECURITY=""
-
-case "$KFX_PROVIDER" in
-  1und1)
-    PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sip.1und1.de}"
-    PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH-212.227.0.0/16}}"
-    ;;
-  1und1-tls)
-    PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sip.1und1.de}"
-    PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH-212.227.0.0/16}}"
-    PROVIDER_TRANSPORT="transport-1und1-tls"
-    PJSIP_SERVER_URI='sip:tls-sip.1und1.de:5061\;transport=tls'
-    PJSIP_AOR_CONTACT='sip:tls-sip.1und1.de:5061\;transport=tls'
-    ENDPOINT_MEDIA_SECURITY=$'media_encryption=sdes\nmedia_encryption_optimistic=no'
-    ;;
-  telekom)
-    PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-tel.t-online.de}"
-    ;;
-  sipgate)
-    PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sipgate.de}"
-    ;;
-  voip2gsm)
-    PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-b.vsip.eu}"
-    PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH-$PROVIDER_DOMAIN}}"
-    ;;
-  fonial)
-    PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sip.plusnet.de}"
-    PJSIP_OUTBOUND_PROXY="${PJSIP_OUTBOUND_PROXY:-${KFX_SIP_OUTBOUND_PROXY-sbc.sip.plusnet.de}}"
-    ;;
-esac
-
-PJSIP_SERVER_URI="${PJSIP_SERVER_URI:-sip:${PROVIDER_DOMAIN}}"
-PJSIP_AOR_CONTACT="${PJSIP_AOR_CONTACT:-sip:${PROVIDER_DOMAIN}}"
-
 REG_NAME="${KFX_PJSIP_REGISTRATION:-kfx-provider}"
-AUTH_NAME="${KFX_PJSIP_AUTH:-kfx-provider-auth}"
-AOR_NAME="${KFX_PJSIP_AOR:-kfx-provider-aor}"
-ENDPOINT_NAME="${KFX_PJSIP_ENDPOINT:-kfx-provider-endpoint}"
-IDENTIFY_NAME="${KFX_PJSIP_IDENTIFY:-kfx-provider-identify}"
-SIP_ID="$PJSIP_USER"
-if [[ "$KFX_PROVIDER" == telekom ]]; then
-  number="${KFX_SIP_NUMBER:-}"
-  case "$number" in
-    0049*) number="${number#00}" ;;
-    0*) number="49${number#0}" ;;
-  esac
-  [[ "$number" =~ ^49[1-9][0-9]+$ ]] || { echo "Telekom-Rufnummer ungültig." >&2; exit 1; }
-  SIP_ID="+$number"
-fi
-CONTACT_USER="$SIP_ID"
-LINE_CONFIG=""
-if [[ "$KFX_PROVIDER" == telekom ]]; then
-  LINE_CONFIG="$(printf 'line=yes\nendpoint=%s' "$ENDPOINT_NAME")"
-elif [[ "$KFX_PROVIDER" == "voip2gsm" || "$KFX_PROVIDER" == "fonial" ]]; then
-  CONTACT_USER="${KFX_FAX_DID:-${KFX_SIP_NUMBER:-$PJSIP_USER}}"
-  LINE_CONFIG="$(printf 'line=yes\nendpoint=%s' "$ENDPOINT_NAME")"
-fi
-
-PJSIP_CLIENT_URI="${PJSIP_CLIENT_URI:-${KFX_PJSIP_CLIENT_URI:-}}"
-if [ -z "$PJSIP_CLIENT_URI" ]; then
-  PJSIP_CLIENT_URI="sip:${SIP_ID}@${PROVIDER_DOMAIN}"
-fi
-
-if [[ -z "$PJSIP_USER" || -z "$PROVIDER_DOMAIN" ||
-      ( -z "$PJSIP_PASS" && ( "$KFX_PROVIDER" != telekom || "$PJSIP_USER" != anonymous@t-online.de ) ) ]]; then
-  echo "ERROR: SIP-User, SIP-Passwort oder Provider-Domain fehlen." >&2
-  exit 1
-fi
-if ! [[ "${SIP_BIND_PORT}" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: SIP_BIND_PORT ungueltig: '${SIP_BIND_PORT}'" >&2
-  exit 1
-fi
-if ! [[ "${PJSIP_EXPIRATION}" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: PJSIP_EXPIRATION ungueltig: '${PJSIP_EXPIRATION}'" >&2
-  exit 1
-fi
-
-ast_cfg_value() {
-  local s="${1-}"
-  s="${s//\\/\\\\}"
-  s="${s//;/\\;}"
-  printf '%s' "$s"
-}
-
-AUTH_TYPE=userpass
-CREDENTIAL="password=$(ast_cfg_value "$PJSIP_PASS")"
-REALM=""
-if [[ "$KFX_PROVIDER" == telekom ]]; then
-  REALM="realm=tel.t-online.de"
-  if [[ -z "$PJSIP_PASS" ]]; then
-    # Asterisk erwartet bei userpass ein Passwort. HA1 bildet das leere Passwort ab.
-    AUTH_TYPE=md5
-    CREDENTIAL="md5_cred=$(printf '%s:tel.t-online.de:' "$PJSIP_USER" | md5sum | cut -d' ' -f1)"
+registrations=("$REG_NAME")
+for ((i=2; i<=line_count; i++)); do registrations+=("kfx-fax-$i"); done
+# Ein Subshell je Nummer hält auch leere Proxy- und Auth-Felder getrennt.
+write_fax_trunk() (
+  local index="$1" key field
+  if (( index > 1 )); then
+    unset PJSIP_USER PJSIP_PASS PJSIP_EXPIRATION PJSIP_OUTBOUND_PROXY PJSIP_IDENTIFY_MATCH PJSIP_CLIENT_URI
+    for field in PROVIDER PROVIDER_LABEL SIP_NUMBER SIP_USER SIP_PASSWORD SIP_DOMAIN SIP_OUTBOUND_PROXY SIP_IDENTIFY_MATCH SIP_EXPIRATION PJSIP_CLIENT_URI PJSIP_FROM_USER; do
+      key="KFX_FAX_${index}_${field}"
+      printf -v "KFX_${field}" '%s' "${!key-}"
+    done
+    key="KFX_FAX_${index}_DID"
+    KFX_FAX_DID="${!key}"
+    KFX_PJSIP_REGISTRATION="kfx-fax-$index"
+    KFX_PJSIP_AUTH="kfx-fax-$index-auth"
+    KFX_PJSIP_AOR="kfx-fax-$index-aor"
+    KFX_PJSIP_ENDPOINT="kfx-fax-$index-endpoint"
+    KFX_PJSIP_IDENTIFY="kfx-fax-$index-identify"
   fi
-fi
+  PJSIP_USER="${PJSIP_USER:-${KFX_SIP_USER:-${KFX_SIP_NUMBER:-}}}"
+  PJSIP_PASS="${PJSIP_PASS:-${KFX_SIP_PASSWORD:-}}"
+  PJSIP_EXPIRATION="${PJSIP_EXPIRATION:-${KFX_SIP_EXPIRATION:-300}}"
 
-pjsip_section_setting_equals() {
-  local file="$1" section="$2" key="$3" expected="$4"
-  awk -v wanted="[${section}]" -v wanted_key="$key" -v expected="$expected" '
-    /^[[:space:]]*\[/ {
-      header=$0
-      sub(/^[[:space:]]*/, "", header)
-      sub(/[[:space:]]*$/, "", header)
-      in_section=(header == wanted)
-      next
-    }
-    in_section {
-      line=$0
-      pos=index(line, "=")
-      if (!pos) next
-      current_key=substr(line, 1, pos - 1)
-      value=substr(line, pos + 1)
-      sub(/^[[:space:]]*/, "", current_key)
-      sub(/[[:space:]]*$/, "", current_key)
-      sub(/^[[:space:]]*/, "", value)
-      sub(/[[:space:]]*$/, "", value)
-      if (current_key == wanted_key && value == expected) found=1
-    }
-    END {exit(found ? 0 : 1)}
-  ' "$file"
-}
+  PROVIDER_DOMAIN="${KFX_SIP_DOMAIN:-}"
+  PJSIP_OUTBOUND_PROXY="${PJSIP_OUTBOUND_PROXY:-${KFX_SIP_OUTBOUND_PROXY:-}}"
+  PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH:-}}"
+  PROVIDER_TRANSPORT="transport-udp"
+  PJSIP_SERVER_URI=""
+  PJSIP_AOR_CONTACT=""
+  ENDPOINT_MEDIA_SECURITY=""
 
-PJSIP="/etc/asterisk/pjsip.conf"
-PJSIP_RESTART_REQUIRED="n"
-if ! pjsip_section_setting_equals "$PJSIP" "system" "compact_headers" "yes" \
-  || ! pjsip_section_setting_equals "$PJSIP" "transport-udp" "type" "transport" \
-  || ! pjsip_section_setting_equals "$PJSIP" "transport-udp" "protocol" "udp" \
-  || ! pjsip_section_setting_equals "$PJSIP" "transport-udp" "bind" "0.0.0.0:${SIP_BIND_PORT}"; then
-  PJSIP_RESTART_REQUIRED="y"
-fi
-if [[ "$KFX_1UND1_TLS_REQUIRED" == "y" ]]; then
-  while IFS='|' read -r key expected; do
-    if ! pjsip_section_setting_equals "$PJSIP" "transport-1und1-tls" "$key" "$expected"; then
-      PJSIP_RESTART_REQUIRED="y"
-      break
+  case "$KFX_PROVIDER" in
+    1und1)
+      PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sip.1und1.de}"
+      PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH-212.227.0.0/16}}"
+      ;;
+    1und1-tls)
+      PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sip.1und1.de}"
+      PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH-212.227.0.0/16}}"
+      PROVIDER_TRANSPORT="transport-1und1-tls"
+      PJSIP_SERVER_URI='sip:tls-sip.1und1.de:5061\;transport=tls'
+      PJSIP_AOR_CONTACT='sip:tls-sip.1und1.de:5061\;transport=tls'
+      ENDPOINT_MEDIA_SECURITY=$'media_encryption=sdes\nmedia_encryption_optimistic=no'
+      ;;
+    telekom)
+      PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-tel.t-online.de}"
+      ;;
+    sipgate)
+      PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sipgate.de}"
+      ;;
+    voip2gsm)
+      PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-b.vsip.eu}"
+      PJSIP_IDENTIFY_MATCH="${PJSIP_IDENTIFY_MATCH:-${KFX_SIP_IDENTIFY_MATCH-$PROVIDER_DOMAIN}}"
+      ;;
+    fonial)
+      PROVIDER_DOMAIN="${PROVIDER_DOMAIN:-sip.plusnet.de}"
+      PJSIP_OUTBOUND_PROXY="${PJSIP_OUTBOUND_PROXY:-${KFX_SIP_OUTBOUND_PROXY-sbc.sip.plusnet.de}}"
+      ;;
+    *) echo "Nicht unterstützter Faxprovider." >&2; exit 1 ;;
+  esac
+
+  PJSIP_SERVER_URI="${PJSIP_SERVER_URI:-sip:${PROVIDER_DOMAIN}}"
+  PJSIP_AOR_CONTACT="${PJSIP_AOR_CONTACT:-sip:${PROVIDER_DOMAIN}}"
+
+  REG_NAME="${KFX_PJSIP_REGISTRATION:-kfx-provider}"
+  AUTH_NAME="${KFX_PJSIP_AUTH:-kfx-provider-auth}"
+  AOR_NAME="${KFX_PJSIP_AOR:-kfx-provider-aor}"
+  ENDPOINT_NAME="${KFX_PJSIP_ENDPOINT:-kfx-provider-endpoint}"
+  IDENTIFY_NAME="${KFX_PJSIP_IDENTIFY:-kfx-provider-identify}"
+  SIP_ID="$PJSIP_USER"
+  if [[ "$KFX_PROVIDER" == telekom ]]; then
+    number="${KFX_SIP_NUMBER:-}"
+    case "$number" in
+      0049*) number="${number#00}" ;;
+      0*) number="49${number#0}" ;;
+    esac
+    [[ "$number" =~ ^49[1-9][0-9]+$ ]] || { echo "Telekom-Rufnummer ungültig." >&2; exit 1; }
+    SIP_ID="+$number"
+  fi
+  CONTACT_USER="$SIP_ID"
+  LINE_CONFIG=""
+  if (( line_count > 1 )); then
+    CONTACT_USER="$KFX_FAX_DID"
+    LINE_CONFIG="$(printf 'line=yes\nendpoint=%s' "$ENDPOINT_NAME")"
+  fi
+  if [[ "$KFX_PROVIDER" == telekom ]]; then
+    CONTACT_USER="$SIP_ID"
+    LINE_CONFIG="$(printf 'line=yes\nendpoint=%s' "$ENDPOINT_NAME")"
+  elif [[ "$KFX_PROVIDER" == "voip2gsm" || "$KFX_PROVIDER" == "fonial" ]]; then
+    CONTACT_USER="${KFX_FAX_DID:-${KFX_SIP_NUMBER:-$PJSIP_USER}}"
+    LINE_CONFIG="$(printf 'line=yes\nendpoint=%s' "$ENDPOINT_NAME")"
+  fi
+
+  PJSIP_CLIENT_URI="${PJSIP_CLIENT_URI:-${KFX_PJSIP_CLIENT_URI:-}}"
+  if [ -z "$PJSIP_CLIENT_URI" ]; then
+    PJSIP_CLIENT_URI="sip:${SIP_ID}@${PROVIDER_DOMAIN}"
+  fi
+
+  if [[ -z "$PJSIP_USER" || -z "$PROVIDER_DOMAIN" ||
+        ( -z "$PJSIP_PASS" && ( "$KFX_PROVIDER" != telekom || "$PJSIP_USER" != anonymous@t-online.de ) ) ]]; then
+    echo "ERROR: SIP-User, SIP-Passwort oder Provider-Domain fehlen." >&2
+    exit 1
+  fi
+  if ! [[ "${SIP_BIND_PORT}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: SIP_BIND_PORT ungueltig: '${SIP_BIND_PORT}'" >&2
+    exit 1
+  fi
+  if ! [[ "${PJSIP_EXPIRATION}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: PJSIP_EXPIRATION ungueltig: '${PJSIP_EXPIRATION}'" >&2
+    exit 1
+  fi
+
+  ast_cfg_value() {
+    local s="${1-}"
+    s="${s//\\/\\\\}"
+    s="${s//;/\\;}"
+    printf '%s' "$s"
+  }
+
+  AUTH_TYPE=userpass
+  CREDENTIAL="password=$(ast_cfg_value "$PJSIP_PASS")"
+  REALM=""
+  if [[ "$KFX_PROVIDER" == telekom ]]; then
+    REALM="realm=tel.t-online.de"
+    if [[ -z "$PJSIP_PASS" ]]; then
+      # Asterisk erwartet bei userpass ein Passwort. HA1 bildet das leere Passwort ab.
+      AUTH_TYPE=md5
+      CREDENTIAL="md5_cred=$(printf '%s:tel.t-online.de:' "$PJSIP_USER" | md5sum | cut -d' ' -f1)"
     fi
-  done <<'EOF'
-type|transport
-protocol|tls
-bind|0.0.0.0:5061
-method|tlsv1_2
-verify_server|yes
-verify_client|no
-require_client_cert|no
-ca_list_file|/etc/ssl/certs/ca-certificates.crt
-allow_reload|no
-EOF
-elif grep -Fxq '[transport-1und1-tls]' "$PJSIP" 2>/dev/null; then
-  PJSIP_RESTART_REQUIRED="y"
-fi
-cp -a "$PJSIP" "${PJSIP}.old.kienzlefax.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+  fi
 
-OUTBOUND_PROXY_LINE=""
-if [ -n "${PJSIP_OUTBOUND_PROXY}" ]; then
-  # Auch komplette Proxy-URIs aus bestehenden ENV-Dateien akzeptieren.
-  proxy_uri="$(printf '%s' "$PJSIP_OUTBOUND_PROXY" | sed -E 's/\\+;/;/g')"
-  case ";${proxy_uri};" in *';lr;'*) ;; *) proxy_uri+=";lr" ;; esac
-  OUTBOUND_PROXY_LINE="outbound_proxy=sip:$(ast_cfg_value "${proxy_uri#sip:}")"
-fi
+  OUTBOUND_PROXY_LINE=""
+  if [ -n "${PJSIP_OUTBOUND_PROXY}" ]; then
+    # Auch komplette Proxy-URIs aus bestehenden ENV-Dateien akzeptieren.
+    proxy_uri="$(printf '%s' "$PJSIP_OUTBOUND_PROXY" | sed -E 's/\\+;/;/g')"
+    case ";${proxy_uri};" in *';lr;'*) ;; *) proxy_uri+=";lr" ;; esac
+    OUTBOUND_PROXY_LINE="outbound_proxy=sip:$(ast_cfg_value "${proxy_uri#sip:}")"
+  fi
 
-if [ -n "${PUBLIC_FQDN}" ]; then
-  EXTERNAL_ADDR_LINES=$(
-    cat <<EOF
-external_signaling_address = ${PUBLIC_FQDN}
-external_media_address     = ${PUBLIC_FQDN}
-EOF
-  )
-else
-  EXTERNAL_ADDR_LINES=$(
-    cat <<'EOF'
-;external_signaling_address = <PUBLIC_FQDN>
-;external_media_address     = <PUBLIC_FQDN>
-EOF
-  )
-fi
-
-IDENTIFY_BLOCK=""
-if [ -n "${PJSIP_IDENTIFY_MATCH}" ]; then
-  IDENTIFY_BLOCK=$(
-    cat <<EOF
+  IDENTIFY_BLOCK=""
+  if [ -n "${PJSIP_IDENTIFY_MATCH}" ]; then
+    IDENTIFY_BLOCK=$(
+      cat <<EOF
 [${IDENTIFY_NAME}]
 type=identify
 endpoint=${ENDPOINT_NAME}
-match=${PJSIP_IDENTIFY_MATCH}
+match=$(ast_cfg_value "$PJSIP_IDENTIFY_MATCH")
 EOF
-  )
-else
-  IDENTIFY_BLOCK=$(
-    cat <<EOF
+    )
+  else
+    IDENTIFY_BLOCK=$(
+      cat <<EOF
 ;[${IDENTIFY_NAME}]
 ;type=identify
 ;endpoint=${ENDPOINT_NAME}
 ;match=<provider-ip-or-network>
 EOF
-  )
-fi
+    )
+  fi
 
-cat >"$PJSIP" <<EOF
-; generated by kienzlefax provider template: ${PROVIDER_LABEL}
-
-[system]
-type=system
-compact_headers=yes
-
-[global]
-type=global
-user_agent=KienzleFax
-
-[transport-udp]
-type=transport
-protocol=udp
-bind=0.0.0.0:${SIP_BIND_PORT}
-
-$(transport_networks "${EXTERNAL_ADDR_LINES}
-
-local_net = 10.0.0.0/8
-local_net = 192.168.0.0/16")
-
+  cat <<EOF
 [${REG_NAME}]
 type=registration
 transport=${PROVIDER_TRANSPORT}
 outbound_auth=${AUTH_NAME}
 server_uri=${PJSIP_SERVER_URI}
 client_uri=$(ast_cfg_value "${PJSIP_CLIENT_URI//\\;/;}")
-contact_user=${CONTACT_USER}
+contact_user=$(ast_cfg_value "$CONTACT_USER")
 ${LINE_CONFIG}
 retry_interval=60
 forbidden_retry_interval=600
@@ -495,7 +449,7 @@ t38_udptl=no
 ;t38_udptl_ec=no
 t38_udptl_nat=no
 from_user=$(ast_cfg_value "${KFX_PJSIP_FROM_USER:-$SIP_ID}")
-from_domain=${PROVIDER_DOMAIN}
+from_domain=$(ast_cfg_value "$PROVIDER_DOMAIN")
 send_pai=yes
 send_rpid=yes
 trust_id_outbound=yes
@@ -509,26 +463,120 @@ ${OUTBOUND_PROXY_LINE}
 
 ${IDENTIFY_BLOCK}
 EOF
+)
+pjsip_section_setting_equals() {
+  local file="$1" section="$2" key="$3" expected="$4"
+  awk -v wanted="[${section}]" -v wanted_key="$key" -v expected="$expected" '
+    /^[[:space:]]*\[/ {
+      header=$0
+      sub(/^[[:space:]]*/, "", header)
+      sub(/[[:space:]]*$/, "", header)
+      in_section=(header == wanted)
+      next
+    }
+    in_section {
+      line=$0
+      pos=index(line, "=")
+      if (!pos) next
+      current_key=substr(line, 1, pos - 1)
+      value=substr(line, pos + 1)
+      sub(/^[[:space:]]*/, "", current_key)
+      sub(/[[:space:]]*$/, "", current_key)
+      sub(/^[[:space:]]*/, "", value)
+      sub(/[[:space:]]*$/, "", value)
+      if (current_key == wanted_key && value == expected) found=1
+    }
+    END {exit(found ? 0 : 1)}
+  ' "$file"
+}
 
-printf '\n#tryinclude "/etc/asterisk/pjsip-kfx-telefonie.conf"\n' >>"$PJSIP"
-if [[ "${KFX_KEEP_PHONE:-n}" == y && -s /etc/asterisk/pjsip-kienzlefon.conf ]]; then
-  printf '\n#tryinclude "/etc/asterisk/pjsip-kienzlefon.conf"\n' >>"$PJSIP"
+PJSIP="/etc/asterisk/pjsip.conf"
+if [[ -n "$render" ]]; then PJSIP="$render/pjsip.conf"; fi
+if [[ -z "$render" ]]; then
+  PJSIP_RESTART_REQUIRED="n"
+  if ! pjsip_section_setting_equals "$PJSIP" "system" "compact_headers" "yes" \
+    || ! pjsip_section_setting_equals "$PJSIP" "transport-udp" "type" "transport" \
+    || ! pjsip_section_setting_equals "$PJSIP" "transport-udp" "protocol" "udp" \
+    || ! pjsip_section_setting_equals "$PJSIP" "transport-udp" "bind" "0.0.0.0:${SIP_BIND_PORT}"; then
+    PJSIP_RESTART_REQUIRED="y"
+  fi
+  if [[ "$KFX_1UND1_TLS_REQUIRED" == "y" ]]; then
+    while IFS='|' read -r key expected; do
+      if ! pjsip_section_setting_equals "$PJSIP" "transport-1und1-tls" "$key" "$expected"; then
+        PJSIP_RESTART_REQUIRED="y"
+        break
+      fi
+    done <<'EOF'
+type|transport
+protocol|tls
+bind|0.0.0.0:5061
+method|tlsv1_2
+verify_server|yes
+verify_client|no
+require_client_cert|no
+ca_list_file|/etc/ssl/certs/ca-certificates.crt
+allow_reload|no
+EOF
+  elif grep -Fxq '[transport-1und1-tls]' "$PJSIP" 2>/dev/null; then
+    PJSIP_RESTART_REQUIRED="y"
+  fi
+  cp -a "$PJSIP" "${PJSIP}.old.kienzlefax.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+fi
+if [ -n "${PUBLIC_FQDN}" ]; then
+  EXTERNAL_ADDR_LINES=$(
+    cat <<EOF
+external_signaling_address = ${PUBLIC_FQDN}
+external_media_address     = ${PUBLIC_FQDN}
+EOF
+  )
+else
+  EXTERNAL_ADDR_LINES=$(
+    cat <<'EOF'
+;external_signaling_address = <PUBLIC_FQDN>
+;external_media_address     = <PUBLIC_FQDN>
+EOF
+  )
 fi
 
-chmod 0640 "$PJSIP" || true
+draft="$(mktemp "${PJSIP}.XXXXXX")"
+trap 'rm -f -- "$draft"' EXIT
+cat >"$draft" <<EOF
+; generated by kienzlefax provider template: ${KFX_PROVIDER_LABEL:-$KFX_PROVIDER}
+
+[system]
+type=system
+compact_headers=yes
+
+[global]
+type=global
+user_agent=KienzleFax
+
+[transport-udp]
+type=transport
+protocol=udp
+bind=0.0.0.0:${SIP_BIND_PORT}
+
+$(transport_networks "${EXTERNAL_ADDR_LINES}
+
+local_net = 10.0.0.0/8
+local_net = 192.168.0.0/16")
+
+EOF
+for ((i=1; i<=line_count; i++)); do
+  write_fax_trunk "$i" >>"$draft"
+done
+
+printf '\n#tryinclude "/etc/asterisk/pjsip-kfx-telefonie.conf"\n' >>"$draft"
+if [[ "${KFX_KEEP_PHONE:-n}" == y && -s /etc/asterisk/pjsip-kienzlefon.conf ]]; then
+  printf '\n#tryinclude "/etc/asterisk/pjsip-kienzlefon.conf"\n' >>"$draft"
+fi
+
+mv -f -- "$draft" "$PJSIP"
+trap - EXIT
+if [[ -n "$render" ]]; then exit 0; fi
+chmod 0640 "$PJSIP"
 chown root:asterisk "$PJSIP" 2>/dev/null || true
-
-echo "[INFO] Wrote: $PJSIP"
-echo "[INFO] Provider=${PROVIDER_LABEL}"
-echo "[INFO] Endpoint=${ENDPOINT_NAME}"
-echo "[INFO] SIP_USER=${PJSIP_USER}"
-echo "[INFO] SIP_DOMAIN=${PROVIDER_DOMAIN}"
-echo "[INFO] SIP_BIND_PORT=${SIP_BIND_PORT}"
-echo "[INFO] PJSIP_EXPIRATION=${PJSIP_EXPIRATION}"
-[ -n "${PJSIP_OUTBOUND_PROXY}" ] && echo "[INFO] OUTBOUND_PROXY=${PJSIP_OUTBOUND_PROXY}" || true
-[ -n "${PJSIP_IDENTIFY_MATCH}" ] && echo "[INFO] IDENTIFY_MATCH=${PJSIP_IDENTIFY_MATCH}" || true
-[ -n "${PUBLIC_FQDN}" ] && echo "[INFO] PUBLIC_FQDN=${PUBLIC_FQDN}" || true
-
+echo "[OK] $line_count Faxleitung(en) in $PJSIP eingerichtet."
 if command -v asterisk >/dev/null 2>&1; then
   if [[ "$PJSIP_RESTART_REQUIRED" == "y" ]]; then
     restart_provider_asterisk "PJSIP-System- oder Transporteinstellung geändert"
@@ -542,6 +590,6 @@ if command -v asterisk >/dev/null 2>&1; then
     exit 1
   fi
   if [[ "${KFX_INSTALLER_FINAL_REG_CHECK:-n}" != y ]]; then
-    check_registrations "$REG_NAME"
+    check_registrations "${registrations[@]}"
   fi
 fi

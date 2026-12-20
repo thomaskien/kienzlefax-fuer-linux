@@ -2,9 +2,20 @@
 # ==============================================================================
 # kienzlefax-install-modular.sh
 #
-# Version: 3.5.4
-# Stand:   2026-12-13
+# Version: 3.5.6
+# Stand:   2026-12-19
 # Autor:   Dr. Thomas Kienzle
+#
+# NEU in 3.5.6:
+# - Separate Telefonie-Ausgangsleitung im Fachmenü einrichten, ändern und entfernen.
+# - Zugangsschutz für SMB-Datenordner und Weboberfläche unabhängig wählen.
+# - Gemeinsames Konto ohne Adminrechte, bestehende Einzelrechte erhalten.
+#
+# NEU in 3.5.5:
+# - Mehrere Faxleitungen mit Empfang, Versand und einem gemeinsamen Standardabsender.
+# - Fachmenü für Faxnummern, Telefonie-Hauptnummer, KIM und Warteschlange.
+# - Vorhandenes KIM bei vollständiger Einrichtung beibehalten.
+# - Rufnummern vor der Aktivierung prüfen und bei einem Fehler zurücknehmen.
 #
 # NEU in 3.5.4:
 # - Modulschnittstelle 1 mit Bestandsprüfung, sieben Rollenplänen und Statusdatei.
@@ -862,6 +873,10 @@ collect_provider_config(){
   while true; do
     ask_default provider_in "Provider fuer ${description}" "${previous:-1und1}"
     provider="$(normalize_provider "$provider_in")"
+    if [[ "$provider" == manual && "$setup_mode" == edit-provider ]]; then
+      echo "Manuell verwaltete SIP-Trunks bleiben außerhalb der automatischen Nummernverwaltung."
+      continue
+    fi
     [[ -n "$provider" ]] && break
     echo "Bitte 1und1, 1und1-tls, telekom, sipgate, voip2gsm, fonial oder manuell eingeben."
   done
@@ -910,8 +925,14 @@ collect_provider_config(){
       echo "SIP Benutzername/Auth-ID darf nicht leer sein."
     done
 
+    local suggested_number saved_user
+    suggested_number="$(provider_value "$saved_prefix" SIP_NUMBER "$user")"
+    saved_user="$(provider_value "$saved_prefix" SIP_USER "")"
+    if [[ "$suggested_number" == "$saved_user" && "$user" =~ ^[+]?[0-9]+$ ]]; then
+      suggested_number="$user"
+    fi
     while true; do
-      ask_default number_raw "SIP Rufnummer / CallerID fuer ${description}" "$(provider_value "$saved_prefix" SIP_NUMBER "$user")"
+      ask_default number_raw "SIP Rufnummer / CallerID fuer ${description}" "$suggested_number"
       number="$(sanitize_digits "$number_raw")"
       [[ -n "$number" ]] && break
       echo "Bitte eine Rufnummer/CallerID mit Ziffern eingeben."
@@ -940,6 +961,11 @@ collect_provider_config(){
 
   client_uri="$(provider_value "$saved_prefix" PJSIP_CLIENT_URI "")"
   from_user="$(provider_value "$saved_prefix" PJSIP_FROM_USER "")"
+  if [[ "$provider" == telekom && "$number" != "$(provider_value "$saved_prefix" SIP_NUMBER "")" ]]; then
+    # Beide Werte werden aus der neuen Telekom-Rufnummer abgeleitet.
+    client_uri=""
+    from_user=""
+  fi
   if [[ "$provider" == "fonial" ]]; then
     ask_optional client_uri "Client-URI fuer ${description} (leer = sip:${user}@${domain})" "$client_uri"
     ask_optional from_user "From-User fuer ${description} (leer = ${user})" "$from_user"
@@ -1340,6 +1366,12 @@ PY
 
 collect_kim_options(){
   [[ "$kim_enabled" == y ]] || return 0
+  if [[ "${KFX_KIM_ENABLED:-n}" == y && "$setup_mode" != edit-kim && "$setup_mode" != add-kim ]]; then
+    echo "[OK] Vorhandene KIM-Einstellungen bleiben erhalten. Änderungen über „KIM konfigurieren“."
+    REMOTE_REFRESH_KIM="${KFX_REMOTE_REFRESH_KIM:-n}"
+    touch "$candidate.keep-kim"
+    return 0
+  fi
   local change=y
   sep "KIM-Versand und TI-Verzeichnis (TLS ab Verbindungsbeginn)"
   if [[ "$RESET_OPTS" == y || -z "${KFX_KIM_SMTP_PASSWORD:-}" || -z "${KFX_KIM_SENDER:-}" ]]; then
@@ -1365,8 +1397,16 @@ collect_kim_options(){
 }
 
 write_kim_options(){
-  local file="$1" key
-  sed -i -E '/^KFX_(KIM_[A-Z_]+|REMOTE_REFRESH_KIM|FAX_ENABLED)=/d' "$file"
+  local file="$1" key saved_kim=""
+  if [[ -f "$candidate.keep-kim" ]]; then
+    saved_kim="$(grep -E '^KFX_(KIM_[A-Z0-9_]+|REMOTE_REFRESH_KIM)=' "$candidate")"
+  fi
+  sed -i -E '/^KFX_(KIM_[A-Z0-9_]+|REMOTE_REFRESH_KIM|FAX_ENABLED)=/d' "$file"
+  if [[ -n "$saved_kim" ]]; then
+    printf 'KFX_FAX_ENABLED=%s\n%s\n' "$fax_enabled" "$saved_kim" >>"$file"
+    chmod 0600 "$file"
+    return 0
+  fi
   {
     printf 'KFX_FAX_ENABLED=%s\nKFX_KIM_ENABLED=%s\nKFX_REMOTE_REFRESH_KIM=%s\n' "$fax_enabled" "$kim_enabled" "${REMOTE_REFRESH_KIM:-n}"
     for key in KFX_KIM_PRINTER_COUNT KFX_KIM_PDF_COUNT KFX_KIM_SENDER KFX_KIM_SMTP_HOST KFX_KIM_SMTP_PORT KFX_KIM_SMTP_USER KFX_KIM_SMTP_PASSWORD KFX_KIM_SMTP_PIN KFX_KIM_LDAP_HOST KFX_KIM_LDAP_PORT KFX_KIM_LDAP_PIN; do
@@ -1504,6 +1544,23 @@ if [[ -f "$ENVFILE" ]]; then
   source "$ENVFILE"
 fi
 
+# Das Fachmenü nutzt dieselben Providerdialoge wie die Erstinstallation.
+# Nur die angefragten Felder gehen in eine private Entwurfsdatei.
+if [[ "$setup_mode" == edit-provider ]]; then
+  saved="$8"
+  [[ "$saved" =~ ^KFX(_PHONE_IN|_PHONE_OUT|_FAX_[0-9]+)?$ || "$saved" == NEW ]] || exit 3
+  if [[ "$saved" == NEW ]]; then saved=""; fi
+  collect_provider_config LINE "$9" "$saved"
+  umask 077
+  {
+    for suffix in PROVIDER PROVIDER_LABEL SIP_NUMBER SIP_USER SIP_PASSWORD SIP_DOMAIN SIP_OUTBOUND_PROXY SIP_IDENTIFY_MATCH SIP_EXPIRATION PJSIP_CLIENT_URI PJSIP_FROM_USER; do
+      key="LINE_$suffix"
+      printf 'KFX_%s=%s\n' "$suffix" "$(quote_env_value "${!key}")"
+    done
+  } >"$candidate.line"
+  exit 0
+fi
+
 configure_hostname(){
   ask_default KFX_HOSTNAME "Hostname für diese Maschine (z.B. fax)" "${KFX_HOSTNAME:-}"
   [[ -n "${KFX_HOSTNAME}" ]] || die "Hostname darf nicht leer sein."
@@ -1520,7 +1577,7 @@ if [[ -n "$plan_queue_only" ]]; then
   if [[ "$plan_kim" == y && "$plan_phone_queue" == n && "$QUEUE_ONLY" == y ]]; then kim_only=y; fi
 else
   echo "Betriebsart wählen"
-  echo "  1  Vollständiges Kienzlefax (Fax, optional Telefoniewarteschlange)"
+  echo "  1  Vollständiges Kienzlefax (Fax, optional Telefoniewarteschlange, vorhandenes KIM bleibt)"
   echo "  2  Nur Telefoniewarteschlange"
   echo "  3  Nur KIM"
   echo "  4  Fax und KIM (optional Telefoniewarteschlange)"
@@ -1537,7 +1594,14 @@ else
   while true; do
     ask_default mode_choice "Betriebsart (1 bis 5)" "$mode_default"
     case "$mode_choice" in
-      1) QUEUE_ONLY=n; break ;;
+      1)
+        QUEUE_ONLY=n
+        if [[ "${KFX_KIM_ENABLED:-n}" == y ]]; then
+          kim_enabled=y
+        elif [[ ! -f "$ENVFILE" ]]; then
+          ask_yes_no kim_enabled "Auch KIM einrichten?" n
+        fi
+        break ;;
       2) QUEUE_ONLY=y; break ;;
       3) QUEUE_ONLY=y; kim_enabled=y; kim_only=y; break ;;
       4) QUEUE_ONLY=n; kim_enabled=y; break ;;
@@ -1559,6 +1623,13 @@ else
   echo "[OK] Betriebsart: Vollständiges Kienzlefax."
 fi
 
+if [[ "$setup_mode" == edit-kim ]]; then
+  RESET_OPTS=y
+  if [[ "$kim_only" == y ]]; then upsert_env_line KFX_QUEUE_ONLY n; fi
+  collect_kim_options
+  write_kim_options "$ENVFILE"
+  exit 0
+fi
 # Beim Ergänzen von KIM bleiben alle anderen Fachoptionen unverändert.
 if [[ "$setup_mode" == add-kim ]]; then
   RESET_OPTS=n
@@ -1568,7 +1639,12 @@ if [[ "$setup_mode" == add-kim ]]; then
 fi
 RESET_OPTS=y
 if [[ -f "$ENVFILE" ]]; then
-  if [[ "$setup_mode" == add-* ]]; then
+  if [[ "$setup_mode" == protected ]]; then
+    [[ "$kim_only" != y && "${KFX_QUEUE_ONLY:-n}" == "$QUEUE_ONLY" ]] ||
+      die "KienzleFon ist eingerichtet. Neue Rollen über den Rollenplan ergänzen. Die Praxisqueue bleibt aktiv."
+    echo "[INFO] KienzleFon ist eingerichtet. Rufnummern und Warteschlange separat im Fachmenü ändern."
+    RESET_OPTS=n
+  elif [[ "$setup_mode" == add-* ]]; then
     RESET_OPTS=n
   else
     ask_yes_no RESET_OPTS "Vorhandene Optionen gefunden (/etc/kienzlefax-installer.env). Neu setzen?" "n"
@@ -1606,6 +1682,10 @@ if [[ "$kim_only" == y ]]; then
   exit 0
 fi
 
+if [[ "$setup_mode" == protected ]]; then
+  write_kim_options "$ENVFILE"
+  exit 0
+fi
 if [[ "$RESET_OPTS" == "n" ]]; then
   if [[ "${KFX_QUEUE_ONLY:-n}" != "y" && ( -z "${KFX_ADMIN_PASSWORD:-}" || -z "${KFX_PROVIDER:-}" || -z "${KFX_SIP_USER:-}" || -z "${KFX_FAX_PRINTER_COUNT:-}" || -z "${KFX_PDF_INPUT_COUNT:-}" ) ]]; then
     log "[INFO] Vorhandene Optionen sind aelter als 3.3.8; Eingaben werden neu gesammelt."
@@ -1656,6 +1736,7 @@ KFX_PJSIP_CLIENT_URI="${PJSIP_CLIENT_URI:-${KFX_PJSIP_CLIENT_URI:-}}"
 [[ -z "${PJSIP_OUTBOUND_PROXY:-}" ]] || KFX_SIP_OUTBOUND_PROXY="$PJSIP_OUTBOUND_PROXY"
 [[ -z "${PJSIP_IDENTIFY_MATCH:-}" ]] || KFX_SIP_IDENTIFY_MATCH="$PJSIP_IDENTIFY_MATCH"
 [[ -z "${PJSIP_EXPIRATION:-}" ]] || KFX_SIP_EXPIRATION="$PJSIP_EXPIRATION"
+previous_fax_number="${KFX_SIP_NUMBER:-}"
 collect_provider_config KFX "die Faxleitung" KFX
 SIP_USER="$KFX_SIP_USER"
 SIP_NUMBER="$KFX_SIP_NUMBER"
@@ -1679,10 +1760,16 @@ if [[ "$CHANGE_ADMIN_PASSWORD" == "y" ]]; then
   fi
 fi
 
-ask_default FAX_DID_IN "FAX DID" "${KFX_FAX_DID:-$SIP_NUMBER}"
+suggested_did="${KFX_FAX_DID:-$SIP_NUMBER}"
+if [[ "$suggested_did" == "$previous_fax_number" ]]; then suggested_did="$SIP_NUMBER"; fi
+ask_default FAX_DID_IN "FAX DID" "$suggested_did"
 FAX_DID="$(sanitize_digits "${FAX_DID_IN:-$SIP_NUMBER}")"
 [[ -n "${FAX_DID}" ]] || die "FAX_DID darf nicht leer sein."
 unset FAX_DID_IN
+if [[ -z "${KFX_FAX_DID:-}" || "${KFX_FAX_ENABLED:-y}" == n || "$setup_mode" == add-fax ]]; then
+  ask_yes_no more_faxes "Weitere Faxnummern oder Empfang und Standardabsender einrichten?" n
+  if [[ "$more_faxes" == y ]]; then touch "$candidate.fax"; fi
+fi
 
 ask_default KFX_PRACTICE_NAME "Praxis-Kopfzeile fuer ausgehende Faxe" "KienzleFax"
 
@@ -1824,6 +1911,10 @@ if [[ "$setup_mode" == add-fax ]]; then
   printf 'KFX_PROVIDER_FAX_LIMIT=%s\n' "$(( KFX_PROVIDER_CHANNEL_LIMIT < 3 ? KFX_PROVIDER_CHANNEL_LIMIT : 3 ))" >>"$env_tmp"
 else
   write_phone_options_to_env "$env_tmp"
+fi
+# Nummernverwaltung bleibt auch beim erneuten Schreiben der Grunddaten erhalten.
+if [[ -f "$ENVFILE" ]]; then
+  grep -E '^KFX_FAX_(LINE_COUNT|DEFAULT|[0-9]+_[A-Z_]+)=' "$ENVFILE" >>"$env_tmp" || [[ $? == 1 ]]
 fi
 write_kim_options "$env_tmp"
 bash -n "$env_tmp"
@@ -2585,18 +2676,20 @@ if systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' | grep -
 fi
 
 
+SMB_DRAFT="$1/smb.conf"
 keep_shares=n
 if [[ "${KFX_ADD_KIM:-n}" == y && "$FAX_PRINTER_COUNT" != 0 && -s /etc/samba/smb.conf ]]; then
   # Beim Ergänzen von KIM insbesondere die OCR- und Praxisfreigaben erhalten.
   keep_shares=y
-  python3 - /etc/samba/smb.conf <<'PY'
+  cp /etc/samba/smb.conf "$SMB_DRAFT"
+  python3 - "$SMB_DRAFT" <<'PY'
 from pathlib import Path
 import re, sys
 p = Path(sys.argv[1])
 p.write_text(re.sub(r"(?ims)^[ \t]*\[pdf-zu-kim[0-9]*\].*?(?=^[ \t]*\[|\Z)", "", p.read_text()))
 PY
 else
-cat > /etc/samba/smb.conf <<EOFSMB
+cat > "$SMB_DRAFT" <<EOFSMB
 [global]
    workgroup = WORKGROUP
    server string = kienzlefax samba
@@ -2624,7 +2717,7 @@ fi
 append_pdf_share(){
   local share="$1"
   local path="$2"
-  cat >> /etc/samba/smb.conf <<EOFSMB
+  cat >> "$SMB_DRAFT" <<EOFSMB
 
 [${share}]
    path = ${path}
@@ -2653,7 +2746,7 @@ if [[ "$keep_shares" == n ]] && (( FAX_PRINTER_COUNT > 0 )); then
     done
   fi
 
-cat >> /etc/samba/smb.conf <<EOFSMB
+cat >> "$SMB_DRAFT" <<EOFSMB
 
 [sendefehler-eingang]
    path = /srv/kienzlefax/sendefehler/eingang
@@ -2684,6 +2777,26 @@ cat >> /etc/samba/smb.conf <<EOFSMB
    create mask = 0640
    directory mask = 2750
 
+[hierhin-scannen-fuer-ocr]
+   path = /srv/scan/eingang
+   browseable = yes
+   read only = no
+   guest ok = yes
+   force user = scanocr
+   force group = scanocr
+   create mask = 0666
+   directory mask = 2777
+
+[scan-eingang]
+   path = /srv/scan/ocr
+   browseable = yes
+   read only = no
+   guest ok = yes
+   force user = scanocr
+   force group = scanocr
+   create mask = 0666
+   directory mask = 2777
+
 [fax-eingang]
    path = /var/spool/asterisk/fax
    browseable = yes
@@ -2698,6 +2811,8 @@ cat >> /etc/samba/smb.conf <<EOFSMB
 EOFSMB
 fi
 
+# Alle Datenordner gemeinsam vor der ersten Aktivierung absichern.
+python3 -IB "$KFX_INTERFACE" --samba-intern "$SMB_DRAFT"
 testparm -s >/dev/null 2>&1 || die "Samba-Konfiguration ist ungueltig: /etc/samba/smb.conf"
 systemctl enable --now smbd nmbd
 systemctl restart smbd nmbd
@@ -3209,55 +3324,7 @@ testparm -s >/dev/null 2>&1 || die "Samba-Konfiguration ist ungueltig: /etc/samb
 systemctl enable --now smbd nmbd
 systemctl restart smbd nmbd
 
-guest_shares=()
-if [[ "${KFX_FAX_ENABLED:-y}" == y ]]; then
-  guest_shares=(
-    sendefehler-eingang
-    sendefehler-berichte
-    hierhin-scannen-fuer-ocr
-    scan-eingang
-    fax-eingang
-  )
-
-  pdf_count="${KFX_PDF_INPUT_COUNT:-1}"
-  if ! [[ "$pdf_count" =~ ^[0-9]+$ ]] || (( pdf_count < 1 || pdf_count > 100 )); then
-    pdf_count=1
-  fi
-  if (( pdf_count <= 1 )); then
-    guest_shares+=(pdf-zu-fax)
-  else
-    for i in $(seq 1 "$pdf_count"); do
-      guest_shares+=("pdf-zu-fax${i}")
-    done
-  fi
-
-fi
-if [[ "${KFX_KIM_ENABLED:-n}" == y ]]; then
-  for ((i=1; i<=KFX_KIM_PDF_COUNT; i++)); do
-    suffix=""
-    if (( KFX_KIM_PDF_COUNT > 1 )); then suffix="$i"; fi
-    guest_shares+=("pdf-zu-kim$suffix")
-  done
-fi
-for share in "${guest_shares[@]}"; do
-  smbclient "//localhost/${share}" -N -c 'ls' >/dev/null 2>&1 \
-    || die "Samba-Gastshare ist lokal nicht erreichbar: ${share}"
-done
-
-[[ "${KFX_FAX_ENABLED:-y}" == y ]] || exit 0
-[[ -n "${KFX_ADMIN_PASSWORD:-}" ]] || die "KFX_ADMIN_PASSWORD fehlt; Admin-Share kann nicht geprueft werden."
-AUTHFILE="$(mktemp)"
-cleanup(){ rm -f "$AUTHFILE"; }
-trap cleanup EXIT
-chmod 0600 "$AUTHFILE"
-{
-  printf 'username = admin\n'
-  printf 'password = %s\n' "$KFX_ADMIN_PASSWORD"
-} >"$AUTHFILE"
-
-smbclient //localhost/sendeberichte -A "$AUTHFILE" -c 'ls' >/dev/null 2>&1 \
-  || die "Samba-Adminshare ist lokal nicht erreichbar: sendeberichte"
-
+python3 -IB "$KFX_INTERFACE" --samba-pruefen-intern
 log "[OK] Alle KienzleFax-Samba-Shares sind lokal erreichbar."
 EOF
   chmod +x "${MOD_DIR}/80-samba-access-check.sh"
@@ -3483,11 +3550,15 @@ lines = [
     "Zugangsdaten:",
     f"- SIP Benutzer/Auth-ID: {e('KFX_SIP_USER', e('KFX_SIP_NUMBER'))}",
     f"- SIP Nummer / CallerID: {e('KFX_SIP_NUMBER')}",
+    f"- Faxleitungen: {e('KFX_FAX_LINE_COUNT', '1')}, Standardabsender: Leitung {e('KFX_FAX_DEFAULT', '1')}",
+    *[f"  {n}. {e('KFX_FAX_DID' if n == 1 else f'KFX_FAX_{n}_DID')} · Empfang {e(f'KFX_FAX_{n}_RECEIVE', 'y')} · Versand {e(f'KFX_FAX_{n}_SEND', 'y')}"
+      for n in range(1, int(e('KFX_FAX_LINE_COUNT', '1')) + 1)],
     f"- SIP Passwort: {e('KFX_SIP_PASSWORD')}",
     "- Linux Benutzer: admin",
     f"- Admin Passwort: {e('KFX_ADMIN_PASSWORD')}",
-    "- Samba Benutzer: admin",
-    "- Samba Passwort: identisch mit Admin Passwort",
+    "- Samba-Adminfreigabe sendeberichte: admin mit dem Admin-Passwort",
+    f"- SMB-Datenordner: {'geschuetzt' if e('KFX_SMB_PROTECTED') == 'y' else 'bisherige Zugriffsregeln'}",
+    f"- Weboberflaeche: {'HTTPS mit Anmeldung' if e('KFX_WEB_PROTECTED') == 'y' else 'ohne Anmeldung'}",
     "",
     *capacity_lines,
     *phone_lines,
@@ -3663,7 +3734,7 @@ if (( $# )); then
 fi
 installer_path="$(readlink -f -- "${BASH_SOURCE[0]}")" || die "Installerpfad nicht auflösbar: ${BASH_SOURCE[0]}"
 installer_dir="${installer_path%/*}"
-if [[ -n "$plan_queue_only" || "${installer_dir##*/}" == installer-modular ]]; then
+if [[ "${installer_dir##*/}" == installer-modular || ( -n "$plan_queue_only" && "$setup_mode" != edit-kim && "$setup_mode" != add-kim ) ]]; then
   package_root="$(dirname -- "$installer_dir")"
   project_module_dir="$package_root/installer-modular"
   check_package "$package_root"
@@ -3673,7 +3744,7 @@ fi
 readonly plan_queue_only plan_phone_queue plan_kim package_root project_module_dir
 require_root
 package_wireguard=n
-if [[ "$phase" == collect && "$plan_phone_queue" == y && "$setup_mode" != add-kim ]]; then
+if [[ "$phase" == collect && "$plan_phone_queue" == y && "$setup_mode" != add-kim && "$setup_mode" != edit-kim ]]; then
   log "[INFO] Die Praxisqueue wird für Kienzlefon eingerichtet."
   ask_yes_no package_wireguard "WireGuard-Telefonie-Installer nach Abschluss separat ausführen?" "n"
   if [[ "$package_wireguard" == "y" ]]; then
@@ -3719,7 +3790,9 @@ if [[ -z "$package_root" && "$KFX_KIM_ENABLED" == y ]]; then
   if [[ "${KFX_WEB_REFRESH:-y}" == n ]] && ! grep -Fq 'kim_printer' /var/www/html/kienzlefax.php; then
     die "Bitte die Weboberfläche für KIM aktualisieren."
   fi
-  maybe_fetch_one "kienzlekim.py" "$URL_KIM" "${MOD_CACHE}/kienzlekim.py" "$KFX_REMOTE_REFRESH_KIM"
+  if [[ ! -f "$work/options.keep-kim" ]]; then
+    maybe_fetch_one "kienzlekim.py" "$URL_KIM" "${MOD_CACHE}/kienzlekim.py" "$KFX_REMOTE_REFRESH_KIM"
+  fi
 fi
 
 if [[ -z "$package_root" && "$kim_only" == n ]]; then
@@ -3754,8 +3827,19 @@ elif [[ "${KFX_RUN_WIREGUARD_INSTALLER:-n}" == y ]]; then
   require_package_file "$project_module_dir/wireguard-installer.sh"
 fi
 
+if [[ "${KFX_FAX_ENABLED:-y}" == y && ( "${KFX_FAX_LINE_COUNT:-1}" != 1 || "${KFX_FAX_1_RECEIVE:-y}" != y ) ]]; then
+  for module in extensions.sh pjsip-provider.sh; do
+    grep -Fxq '# KFX_FAX_LINES=1' "$project_module_dir/$module" ||
+      die "Modulcache: $module für die Faxnummernverwaltung aktualisieren."
+  done
+fi
+if [[ "${KFX_FAX_ENABLED:-y}" == y && "$setup_mode" != add-kim && "$setup_mode" != keep-fon ]] &&
+   [[ "${KFX_SMB_PROTECTED:-n}" == y || -s /etc/samba/smb.conf ]]; then
+  grep -Fxq '# KFX_MANAGED_SHARES=1' "$project_module_dir/scan_ocr.sh" ||
+    die "Bitte scan_ocr.sh für die gemeinsame Freigabeverwaltung aktualisieren."
+fi
 sep "Module ausführen (feste Reihenfolge)"
-if [[ "$setup_mode" == keep-fon && "$KFX_FAX_ENABLED" == n && "$KFX_KIM_ENABLED" == n ]]; then
+if [[ ( "$setup_mode" == keep-fon || "$setup_mode" == add-kim ) && "$KFX_FAX_ENABLED" == n && "$KFX_KIM_ENABLED" == n ]]; then
   return 0
 fi
 if [[ "$setup_mode" == add-kim || "$setup_mode" == keep-fon ]]; then
@@ -3765,10 +3849,13 @@ run_module "${MOD_DIR}/10-packages.sh"
 if [[ "$KFX_FAX_ENABLED" == y || "$KFX_KIM_ENABLED" == y ]]; then
   run_module "${MOD_DIR}/20-dirs-acl.sh"
   if [[ "$KFX_FAX_ENABLED" == y && "$setup_mode" != add-kim && "$setup_mode" != keep-fon ]]; then run_module "${MOD_DIR}/30-admin-user.sh"; fi
+  if [[ "${KFX_WEB_PROTECTED:-n}" == y ]]; then
+    python3 -IB "$KFX_INTERFACE" --web-intern
+  fi
   run_module "${MOD_DIR}/40-web-ssl.sh" "$package_root"
-  run_module "${MOD_DIR}/50-cups-samba.sh"
+  run_module "${MOD_DIR}/50-cups-samba.sh" "$work"
 
-  if [[ "$KFX_KIM_ENABLED" == y ]]; then
+  if [[ "$KFX_KIM_ENABLED" == y && ! -f "$work/options.keep-kim" ]]; then
     run_module "${MOD_DIR}/55-kim.sh" "$project_module_dir/kienzlekim.py"
   fi
   if [[ "$setup_mode" == add-kim || "$setup_mode" == keep-fon ]]; then
@@ -3777,7 +3864,7 @@ if [[ "$KFX_FAX_ENABLED" == y || "$KFX_KIM_ENABLED" == y ]]; then
   fi
   if [[ "$KFX_FAX_ENABLED" == y ]]; then
     sep "Scan-OCR installieren"
-    run_project_script "${project_module_dir}/scan_ocr.sh"
+    KFX_MANAGED_SHARES=y run_project_script "${project_module_dir}/scan_ocr.sh"
   fi
   if [[ "$kim_only" == y ]]; then
     run_module "${MOD_DIR}/80-samba-access-check.sh"
@@ -3981,7 +4068,11 @@ elif [[ "${KFX_QUEUE_ONLY:-n}" == "y" ]]; then
   echo "Installationsmodus: NUR TELEFONIEWARTESCHLANGE"
   echo "Fax, Faxdrucker, OCR, Web, Samba, AMI, Worker und Installations-PDF: nicht installiert"
 else
-  echo "Web: http://$(hostname)/ -> /kienzlefax.php"
+  if [[ "${KFX_WEB_PROTECTED:-n}" == y ]]; then
+    echo "Web mit Anmeldung: https://$(hostname)/kienzlefax.php"
+  else
+    echo "Web: http://$(hostname)/ -> /kienzlefax.php"
+  fi
   echo "Web SSL (self-signed 50y): https://$(hostname)/"
 fi
 echo "SIP Bind Port (Provider): ${KFX_SIP_BIND_PORT}"
@@ -4037,6 +4128,7 @@ fi
 registrations=()
 if [[ "${KFX_QUEUE_ONLY:-n}" != y && "${KFX_PROVIDER:-1und1}" != manual ]]; then
   registrations+=("${KFX_PJSIP_REGISTRATION:-kfx-provider}")
+  for ((i=2; i<=${KFX_FAX_LINE_COUNT:-1}; i++)); do registrations+=("kfx-fax-$i"); done
 fi
 if [[ "${KFX_PHONE_QUEUE_ENABLED:-n}" == y ]]; then
   if [[ "${KFX_PHONE_IN_PROVIDER:-1und1}" != manual ]]; then registrations+=(kfx-phone-in-registration); fi
