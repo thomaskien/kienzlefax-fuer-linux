@@ -7,7 +7,7 @@ root="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 if [[ $# == 1 && "$1" == --pruefen ]]; then
   exec python3 -IB "$root/installer-modular/modulschnittstelle.py" --paket-intern
 fi
-[[ $# == 2 && "$1" == --output && "$2" == /* ]] || die "Aufruf: bash scripts/pack.sh --pruefen oder --output /absoluter/pfad/kienzlefax-3.5.7.tar.gz"
+[[ $# == 2 && "$1" == --output && "$2" == /* ]] || die "Aufruf: bash scripts/pack.sh --pruefen oder --output /absoluter/pfad/kienzlefax-3.5.8.tar.gz"
 output="$2"
 [[ ! -d "$output" ]] || die "Ausgabe ist ein Verzeichnis: $output"
 manifest="$root/installer-modular/package-files.txt"

@@ -2,7 +2,7 @@
 
 **Faxserver und optionale Asterisk-Telefoniewarteschlange für Arztpraxen und andere kleine Einrichtungen**
 
-**Installer und Weboberfläche** 3.5.7 · **Zielsystem** Debian Linux · **Telefonie** Asterisk/PJSIP
+**Installer und Weboberfläche** 3.5.8 · **Zielsystem** Debian Linux · **Telefonie** Asterisk/PJSIP
 
 [Changelog](CHANGELOG.md) · [Veröffentlichte Installationspakete auf GitHub](https://github.com/thomaskien/kienzlefax-fuer-linux/releases)
 
@@ -41,7 +41,7 @@ kann außerdem ein separater WireGuard-Telefonie-Installer für die Ausführung 
 
 ### Rufnummern, Wahlregeln und Zugriffsschutz
 
-Eine Anlage mit älterem Stand zuerst mit dem lokalen Paket 3.5.7 aktualisieren.
+Eine Anlage mit älterem Stand zuerst mit dem lokalen Paket 3.5.8 aktualisieren.
 Anschließend im Universalinstaller **Kienzlefax / KIM → Konfigurieren**
 wählen oder im entpackten KienzleFax-Verzeichnis die beiden Schritte einzeln ausführen.
 
@@ -50,7 +50,7 @@ bash ./kienzlefax-installer.sh --update
 bash ./kienzlefax-installer.sh --konfigurieren
 ```
 
-Bei bereits installiertem 3.5.7 genügt der zweite Aufruf. Das Fachmenü
+Bei bereits installiertem 3.5.8 genügt der zweite Aufruf. Das Fachmenü
 erscheint auch beim direkten Start auf einer eingerichteten Anlage.
 Die verfügbaren Punkte hängen von den installierten Funktionen ab.
 
@@ -79,7 +79,15 @@ erfordert eine zusätzliche Bestätigung. **3 → E** entfernt den separaten
 Ausgang nach Bestätigung. Anschließend nutzt die Anlage wieder die Hauptleitung.
 **3 → H** ändert nur den Hauptanschluss, wenn der separate Ausgang eingerichtet ist.
 
-**Wahlregeln ab 3.5.7.** Unter **3 → W** die Hauptleitung mit **H** oder
+**Faxwahl ab 3.5.8.** Für den Versand gilt automatisch der Provider des
+Standardabsenders. Unter **2 → S** lässt sich die Faxleitung wechseln.
+Die Weboberfläche akzeptiert für deutsche Ziele `0…`, `0049…`, `+49…` und
+`49…`. Über Telekom-Festnetz wählt Asterisk daraus `+49…`, über 1&1 und
+voip2gsm wie bisher `0…`. Die Faxnummer des Absenders bleibt dabei erhalten.
+Das Update übernimmt die neue Wahlregel auch auf reinen Faxanlagen.
+Eine erneute Konfiguration ist dafür nicht erforderlich.
+
+**Telefonie-Wahlregeln ab 3.5.7.** Unter **3 → W** die Hauptleitung mit **H** oder
 die separate Ausgangsleitung mit **A** wählen. Das Zielformat bestimmt, wie
 der Anschluss eine deutsche Zielrufnummer an den Provider übergibt.
 Die Absenderrufnummer, die Faxwahl und die Berechtigungen bleiben dabei erhalten.
@@ -281,7 +289,8 @@ Für einen Versionswechsel `--update` ohne Rollenargument verwenden. Das Update
 sichert und ersetzt die betroffenen Programmdateien und hinterlegt den Paketstand
 unter `/usr/local/lib/kienzlefax-installer/release`. Ab 3.5.7 prüft es außerdem
 die Zielformate der Telefonieanschlüsse und korrigiert bei Bedarf die zugehörigen
-Wahlregeln und Mobilziele. Ein geänderter Rufplan wird bei freier Anlage neu
+Wahlregeln und Mobilziele. Ab 3.5.8 gleicht es auch das Zielformat der
+sendenden Faxleitung in `[fax-out]` ab. Ein geänderter Rufplan wird bei freier Anlage neu
 geladen und geprüft. Eigene Wahlformate, Rufverteilung, Netzfreigaben, Drucker,
 Daten und Dienstaktivierungen bleiben erhalten.
 Asterisk wird für ein Softwareupdate nicht neu gebaut oder neu gestartet. Bei
@@ -310,7 +319,7 @@ Sicherung aufbewahren und die Anlage vor weiteren Änderungen prüfen.
 Im Kienzlefax-Arbeitsverzeichnis auf macOS oder Linux packen.
 
 ```bash
-bash scripts/pack.sh --output /absoluter/pfad/kienzlefax-3.5.7.tar.gz
+bash scripts/pack.sh --output /absoluter/pfad/kienzlefax-3.5.8.tar.gz
 ```
 
 Die Positivliste `installer-modular/package-files.txt` legt den Archivinhalt fest.
@@ -319,11 +328,11 @@ Dateien direkt aus dem Arbeitsverzeichnis und erfasst damit auch uncommittete un
 noch ungetrackte Änderungen.
 
 Auf dem Debian-Zielsystem in ein leeres Verzeichnis entpacken und den Installer
-als `root` starten. Für das Installationspaket 3.5.7 gilt folgender Aufruf.
+als `root` starten. Für das Installationspaket 3.5.8 gilt folgender Aufruf.
 
 ```bash
 mkdir -p /opt/kombi
-tar -xzf /absoluter/pfad/kienzlefax-3.5.7.tar.gz -C /opt/kombi
+tar -xzf /absoluter/pfad/kienzlefax-3.5.8.tar.gz -C /opt/kombi
 bash /opt/kombi/kienzlefax/kienzlefax-installer.sh
 ```
 

@@ -3,11 +3,12 @@
  * kienzlefax.php
  * Producer Web-UI (sendet NICHT selbst).
  *
- * Version: 3.5.7
+ * Version: 3.5.8
  * Author: Dr. Thomas Kienzle
- * Stand: 2026-12-19
+ * Stand: 2026-12-21
  *
  * Changelog (komplett):
+ * - 3.5.8 (2026-12-21): Gemeinsamer Versionsstand mit den providerabhängigen Faxwahlregeln.
  * - 3.5.7 (2026-12-20): Gemeinsamer Versionsstand mit den Telefonie-Wahlregeln im Installer.
  * - 3.5.6 (2026-12-19): Optionaler HTTPS-Zugang mit gemeinsamem SMB- und Web-Konto.
  * - 3.5.5 (2026-12-19): Der Installer bestimmt den Standardabsender für alle Faxe.
@@ -287,7 +288,7 @@ $MAX_ARCHIVE_LIST = 25;
 $MAX_INBOX_LIST   = 200;
 
 $APP_TITLE   = 'kienzlefax';
-$APP_VERSION = '3.5.7';
+$APP_VERSION = '3.5.8';
 $APP_AUTHOR  = 'Dr. Thomas Kienzle';
 
 // Audio-Datei (liegt neben dieser PHP)

@@ -206,6 +206,36 @@ exten => 5003,1,Goto(kzf-in-direct-red,5003,1)
         self.assertNotIn("kfx-fax-2", (self.ast/"pjsip.conf").read_text())
         self.assertIn("@kfx-provider-endpoint,60", (self.ast/"extensions.conf").read_text())
 
+    def test_reject_stale_fax_module_after_phone_menu(self):
+        script = self.fixture.t.package / kombi.MOD / "extensions.sh"
+        original = script.read_text()
+        self.addCleanup(script.write_text, original)
+        script.write_text(original.replace("# KFX_FAX_FORMATS=1", ""))
+        before = self.snapshot()
+        for answers in (["2"], ["3", "h", *account("3002"), "2"]):
+            with self.subTest(start=answers[0]):
+                result = self.fixture.call("--konfigurieren", answers=answers, code=3)
+                self.assertIn("Faxwahlregeln", result.stderr)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_fax_provider_follows_sender(self):
+        phone = self.ast / "extensions-kfx-telefonie.conf"
+        original_phone = phone.read_bytes()
+        self.fixture.call("--konfigurieren", answers=[
+            "2", "h", "2", "0305550101", "alias@example.invalid", "test", "test", "", "", "", "",
+            "", "", "", "s", "2", "w", "j"])
+        plan = self.ast / "extensions.conf"
+        self.assertIn("Set(NORM=+${EXTEN})", plan.read_text())
+        self.assertIn("Dial(PJSIP/${NORM}@kfx-fax-2-endpoint,60,", plan.read_text())
+        sip = self.ast / "pjsip.conf"
+        trunks = sip.read_bytes()
+        self.fixture.call("--konfigurieren", answers=["2", "s", "1", "w", "j"])
+        self.assertIn("Set(NORM=0${EXTEN:2})", plan.read_text())
+        self.assertIn("Dial(PJSIP/${NORM}@kfx-provider-endpoint,60,", plan.read_text())
+        self.assertNotIn("; BEGIN KFX Faxziel", plan.read_text())
+        self.assertEqual(trunks, sip.read_bytes())
+        self.assertEqual(original_phone, phone.read_bytes())
+
     def test_new_tls_and_promote_second(self):
         kombi.write(self.host/"etc/ssl/certs/ca-certificates.crt", "Test")
         result = self.fixture.call("--konfigurieren", answers=[

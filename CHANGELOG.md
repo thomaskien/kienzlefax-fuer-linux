@@ -1,5 +1,13 @@
 # KienzleFax – Changelog
 
+## 3.5.8 · 21. Dezember 2026
+
+- **Faxwahl je Provider.** Für deutsche Faxziele verwendet Telekom-Festnetz jetzt `+49…`. Die Weboberfläche nimmt weiterhin `0…`, `0049…`, `+49…` und `49…` an. Bei 1&1, voip2gsm und den übrigen Providern bleibt die bisherige Wahlweise erhalten.
+- **Mehrere Faxleitungen.** Der Provider des unter **2 → S** ausgewählten Standardabsenders bestimmt das Zielformat. Die Wahlregeln der Telefonie unter **3 → W** sind davon unabhängig.
+- **Update von 3.5.7.** Auch auf reinen Faxanlagen gleicht `--update` den Faxausgang bei freier Anlage ab. Der Installer prüft den geladenen Rufplan und stellt bei einem Fehler den vorherigen Stand wieder her. Faxempfang, Absenderrufnummer und SIP-Anmeldung bleiben unverändert.
+
+[Installationspaket](https://github.com/thomaskien/kienzlefax-fuer-linux/releases/download/v3.5.8/kienzlefax-3.5.8.tar.gz) · [SHA-256-Prüfsumme](https://github.com/thomaskien/kienzlefax-fuer-linux/releases/download/v3.5.8/kienzlefax-3.5.8.tar.gz.sha256) · [Anleitung](readme.md#rufnummern-wahlregeln-und-zugriffsschutz)
+
 ## 3.5.7 · 20. Dezember 2026
 
 KienzleFax 3.5.7 behebt einen Fehler bei ausgehenden Anrufen über Telekom-Festnetz. Der Anschluss konnte deutsche Rufnummern im Format `49…` ohne Plus mit `404 Not Found` ablehnen.

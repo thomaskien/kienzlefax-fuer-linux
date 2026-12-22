@@ -15,7 +15,7 @@ import tempfile
 import time
 
 MODULE = "kienzlefax"
-VERSION = "3.5.7"
+VERSION = "3.5.8"
 ROLES = ("fax", "kim", "fon", "fax-kim", "fax-fon", "kim-fon", "fax-kim-fon")
 FEATURES = {"fax": "fax", "kim": "kim", "fon": "telefoniebasis"}
 ROOT = Path("/")
@@ -327,7 +327,7 @@ def idle():
             "Asterisk hat belegte Kanäle oder der Kanalstatus ist unklar. Später erneut versuchen.", 4)
 
 
-def check_phone(features, *, channels=False):
+def check_phone(features, *, channels=False, verify_fax=False):
     if not features & {"telefoniebasis", "fax"}:
         return
     if channels:
@@ -336,6 +336,11 @@ def check_phone(features, *, channels=False):
         response = invoke("asterisk", "-rx", "dialplan show fax-out")
         require("fax-out" in response and "There is no" not in response,
                 "Asterisk hat den Fax-Dialplan nicht geladen.")
+        if verify_fax and "; BEGIN KFX Faxziel" in text_file(FAX_PLAN):
+            fax = section(FAX_PLAN.read_text(), "fax-out")
+            expected = re.findall(r"Set\(NORM=[^)]+\)|Dial\(PJSIP/\$\{NORM\}@[^,]+,", fax)
+            require(len(expected) == 2 and all(value in response for value in expected),
+                    "Asterisk hat die Faxwahlregel nicht vollständig geladen.")
     if "telefoniebasis" in features:
         require(re.search(r"^praxis has ", invoke("asterisk", "-rx", "queue show praxis"), re.M),
                 "Asterisk hat die Queue praxis nicht geladen.")
@@ -518,7 +523,7 @@ def restore():
                 atomic(path, copy.read_bytes(), attributes=copy)
             else:
                 path.unlink(missing_ok=True)
-        changed = {Path(entry["path"]) for entry in info["files"]} & {PHONE_PLAN, FON_PLAN}
+        changed = {Path(entry["path"]) for entry in info["files"]} & {FAX_PLAN, PHONE_PLAN, FON_PLAN}
         if changed:
             reload_numbers(changed, False)
         restart(states)
@@ -544,16 +549,24 @@ def phone_lock():
         try:
             fcntl.flock(source, fcntl.LOCK_NB | fcntl.LOCK_EX)
         except BlockingIOError as exc:
-            raise Problem("Die Telefoniekonfiguration wird gerade bearbeitet.", 4) from exc
+            raise Problem("Die Anschlusskonfiguration wird gerade bearbeitet.", 4) from exc
         yield
 
 
 def update_targets(contents):
     with tempfile.TemporaryDirectory() as name:
         originals = number_files()
-        rules = target_changes(Path(name).resolve(), originals, settings(ENV),
-                               contents["installer-modular/telefonie-queue.sh"].decode())
-        require(number_files() == originals, "Die Telefoniekonfiguration hat sich zwischenzeitlich geändert.")
+        env, features = settings(ENV), roles(ENV)
+        rules = {}
+        if "telefoniebasis" in features:
+            rules = target_changes(Path(name).resolve(), originals, env,
+                                   contents["installer-modular/telefonie-queue.sh"].decode())
+        if "fax" in features:
+            require(FAX_PLAN in originals, "Fax-Rufplan fehlt.")
+            plan = fax_targets(originals[FAX_PLAN].decode(), contents["installer-modular/extensions.sh"].decode(), env)
+            if plan.encode() != originals[FAX_PLAN]:
+                rules[FAX_PLAN] = plan.encode()
+        require(number_files() == originals, "Die Anschlusskonfiguration hat sich zwischenzeitlich geändert.")
         return originals, rules
 
 
@@ -561,7 +574,7 @@ def update(contents, before):
     features = active(before)
     programs = program_files(contents, features)
     rules = {}
-    if "telefoniebasis" in features:
+    if features & {"fax", "telefoniebasis"}:
         originals, rules = update_targets(contents)
         programs.update(rules)
     states = {name: service_active(name) for name in services(features)}
@@ -581,7 +594,7 @@ def update(contents, before):
                 commit()
                 raise
         if rules:
-            require(number_files() == originals, "Telefoniekonfiguration während der Aktualisierung geändert.")
+            require(number_files() == originals, "Anschlusskonfiguration während der Aktualisierung geändert.")
         for path, data in programs.items():
             mode = 0o755 if path.parent == LIB / "modules" else 0o644
             atomic(path, data, mode, path if path.exists() else None, changed=True)
@@ -590,7 +603,7 @@ def update(contents, before):
         if rules:
             idle()
             reload_numbers(rules, False)
-            print("[OK] SIP-Zielformate abgeglichen und Telefonie geprüft.")
+            print("[OK] SIP-Zielformate abgeglichen und Rufplan geprüft.")
         restart(states)
         check_components(features)
         check_phone(features)
@@ -902,6 +915,43 @@ def target_format(env, role):
 def outgoing(env):
     role = "OUT" if env.get("KFX_PHONE_SEPARATE_OUTBOUND") == "y" else "IN"
     return phone_endpoint(role), env[f"KFX_PHONE_{role}_SIP_NUMBER"]
+
+
+def fax_targets(text, template, env):
+    """Nur die deutsche Zielwahl des aktiven Faxabsenders abgleichen."""
+    sender = env.get("KFX_FAX_DEFAULT", "1")
+    lines = fax_lines(env)
+    require(sender in {str(i) for i, line in enumerate(lines, 1) if line["SEND"] == "y"},
+            "Ungültiger Standardabsender für die Faxwahl.")
+    provider = lines[int(sender)-1].get("PROVIDER")
+    fmt = PROVIDER_FORMAT.get(provider, "national")
+    if fmt == "national" and "; BEGIN KFX Faxziel" not in text:
+        return text
+    local = section(text, "fax-out")
+    pattern = re.compile(r"(?ms)^; BEGIN KFX Faxziel\n.*?^; END KFX Faxziel\n")
+    blocks = pattern.findall(template)
+    require(len(blocks) == 1, "Bitte extensions.sh für die Faxwahlregeln aktualisieren.")
+    block = blocks[0]
+    result = local.replace(block, "", 1)
+    require("; BEGIN KFX Faxziel" not in result and "; END KFX Faxziel" not in result,
+            "Faxwahlregel in [fax-out] wurde verändert oder ist mehrfach vorhanden.")
+    endpoint = env.get("KFX_PJSIP_ENDPOINT") or "kfx-provider-endpoint"
+    if sender != "1":
+        endpoint = f"kfx-fax-{sender}-endpoint"
+    dial = "Dial(PJSIP/${NORM}@"+endpoint+",60,gU(kfx_sendfax^"
+    formats = {"national": "0${EXTEN:2}", "e164_plus": "+${EXTEN}"}
+    current = re.findall(r"(?m)^exten => _49X\.,1,NoOp\(FAX OUT normalize 49\.\.\. -> (\w+) \|", result)
+    require(len(current) == 1 and current[0] in formats and result.count(dial) == 1 and
+            result.count("Set(NORM=") == 1 and f" same => n,Set(NORM={formats[current[0]]})\n" in result,
+            "Faxausgang weicht von der installierten Wahlregel ab. Bitte [fax-out] prüfen.")
+    if fmt != "national":
+        require(not re.search(r"(?m)^\s*exten\s*=>\s*_(?:\+49|0049|0\[1-9\])", result),
+                "Eigene Faxwahlregel vorhanden. Bitte [fax-out] prüfen.")
+        result = result.replace("\n", "\n"+block, 1)
+    old = current[0]
+    result = result.replace("normalize 49... -> "+old, "normalize 49... -> "+fmt, 1)
+    result = result.replace(f"Set(NORM={formats[old]})", f"Set(NORM={formats[fmt]})", 1)
+    return text.replace(local, result, 1)
 
 
 def local_targets(text, template, env):
@@ -1743,7 +1793,8 @@ def prepare_numbers(main, work, originals, old, env, changes):
             sip = sip.rstrip() + "\n\n" + section(planned, "transport-1und1-tls")
         set_text(FAX_SIP, sip)
         if ("2" in changes or change_main) and "fax" in roles(candidate):
-            invoke("bash", scripts / "extensions.sh", "--render", candidate, draft)
+            invoke("env", "KFX_INTERFACE="+str(Path(__file__).resolve()),
+                   "bash", scripts / "extensions.sh", "--render", candidate, draft)
             generated_plan = (draft / FAX_PLAN.name).read_text()
             plan = read(FAX_PLAN)
             if "2" in changes:
@@ -1917,7 +1968,7 @@ def reload_numbers(paths, restart_transport):
         if QUEUE in paths:
             reload("module reload app_queue.so")
     features = roles(ENV)
-    check_phone(features)
+    check_phone(features, verify_fax=FAX_PLAN in paths)
     if FON_PLAN in paths and "[kzf-phone]" in text_file(FON_PLAN):
         mobile = section(FON_PLAN.read_text(), "kzf-phone")
         targets = re.findall(r"Dial\((PJSIP/\+?[0-9]+@[A-Za-z0-9_-]+),", mobile)
@@ -2000,6 +2051,8 @@ def configure_numbers(main, work, choice, before, action):
     changed = set()
     while True:
         if choice == "2":
+            require("# KFX_FAX_FORMATS=1" in text_file(scripts / "extensions.sh").splitlines(),
+                    "Bitte extensions.sh für die Faxwahlregeln aktualisieren.")
             edit_fax(work)
         elif choice == "3":
             if edit_phone(work) != "w":
@@ -2217,8 +2270,8 @@ def setup(main, action, role, before, contents):
                     atomic(STATE / "web-inaktiv.php", page.read_bytes())
                     page.unlink()
             check_components(features)
-            check_phone(features)
             configured = features if mode not in ("add-kim", "keep-fon") else features - old
+            check_phone(features, verify_fax="fax" in configured)
             if (work / "options.keep-kim").exists():
                 configured = configured - {"kim"}
             for service in services(configured):
@@ -2293,13 +2346,13 @@ def run(main, args):
             if planned == "update":
                 check_targets(contents, active(before))
         if action == "pruefen":
-            if planned == "update" and "telefoniebasis" in active(before):
+            if planned == "update" and active(before) & {"fax", "telefoniebasis"}:
                 _, rules = update_targets(contents)
                 if rules:
                     print("Das Update gleicht SIP-Zielformate und gegebenenfalls Mobilziele ab.")
             print("KienzleFax-Paket und lokale Voraussetzungen geprüft.")
         elif action == "update":
-            with phone_lock() if "telefoniebasis" in active(before) else contextlib.nullcontext():
+            with phone_lock() if active(before) & {"fax", "telefoniebasis"} else contextlib.nullcontext():
                 update(contents, before)
         else:
             setup(main, action, role, before, contents)
@@ -2307,7 +2360,10 @@ def run(main, args):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:2] == ["--wahl-intern"]:
+        if sys.argv[1:2] == ["--faxwahl-intern"]:
+            options, plan, script = map(Path, sys.argv[2:])
+            plan.write_text(fax_targets(plan.read_text(), script.read_text(), settings(options)))
+        elif sys.argv[1:2] == ["--wahl-intern"]:
             options, plan, script = map(Path, sys.argv[2:])
             plan.write_text(local_targets(plan.read_text(), script.read_text(), settings(options)))
         elif sys.argv[1:2] in (["--web-intern"], ["--samba-intern"], ["--samba-pruefen-intern"]):

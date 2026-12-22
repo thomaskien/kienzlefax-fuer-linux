@@ -2,9 +2,14 @@
 # ==============================================================================
 # kienzlefax-install-modular.sh
 #
-# Version: 3.5.7
-# Stand:   2026-12-20
+# Version: 3.5.8
+# Stand:   2026-12-21
 # Autor:   Dr. Thomas Kienzle
+#
+# NEU in 3.5.8:
+# - Die Faxleitung des Standardabsenders bestimmt das Zielformat.
+# - Deutsche Faxziele über Telekom-Festnetz mit +49 wählen.
+# - Bestehende Wahlregeln beim Update auch ohne Telefoniebasis abgleichen.
 #
 # NEU in 3.5.7:
 # - Zielformat je Telefonieanschluss unter Punkt 3 / W und bei Providerwechsel.
@@ -3835,6 +3840,10 @@ fi
 if [[ "${KFX_PHONE_QUEUE_ENABLED:-n}" == y && "$setup_mode" != add-kim && "$setup_mode" != keep-fon ]]; then
   grep -Fxq '# KFX_PHONE_FORMATS=1' "$project_module_dir/telefonie-queue.sh" ||
     die "Modulcache: telefonie-queue.sh für die Wahlregeln aktualisieren."
+fi
+if [[ "${KFX_FAX_ENABLED:-y}" == y && "$setup_mode" != add-kim && "$setup_mode" != keep-fon ]]; then
+  grep -Fxq '# KFX_FAX_FORMATS=1' "$project_module_dir/extensions.sh" ||
+    die "Modulcache: extensions.sh für die Faxwahlregeln aktualisieren."
 fi
 if [[ "${KFX_FAX_ENABLED:-y}" == y && ( "${KFX_FAX_LINE_COUNT:-1}" != 1 || "${KFX_FAX_1_RECEIVE:-y}" != y ) ]]; then
   for module in extensions.sh pjsip-provider.sh; do

@@ -2,6 +2,7 @@
 # IMMER verwenden wenn der KienzleFax-Dialplan fuer Fax und den gemeinsamen Provider-Eingang geschrieben wird.
 # KFX_PROVIDER_PROFILES=fonial-voip2gsm-v1
 # KFX_TELEKOM_PROFILE=1
+# KFX_FAX_FORMATS=1
 set -euo pipefail
 
 ENVFILE="/etc/kienzlefax-installer.env"
@@ -221,6 +222,11 @@ clearglobalvars=no
 ; FAX-OUT
 ; =============================================================================
 [fax-out]
+; BEGIN KFX Faxziel
+exten => _+49X.,1,Goto(${EXTEN:1},1)
+exten => _0049X.,1,Goto(${EXTEN:2},1)
+exten => _0[1-9]X.,1,Goto(49${EXTEN:1},1)
+; END KFX Faxziel
 ; BEGIN voip2gsm
 ; Die Weboberflaeche speichert internationale Ziele ohne + bzw. 00.
 exten => _+X.,1,Goto(00${EXTEN:1},1)
@@ -515,6 +521,9 @@ if not entries:
     text = text.replace("exten => __KFX_FAX_DID__,1,NoOp(Inbound Fax)", "exten => disabled,1,Hangup(21)")
 path.write_text(text.replace("__KFX_RECEIVERS__", "\n".join(aliases)).replace("__KFX_FAX_DID__", first))
 PY
+
+interface="${KFX_INTERFACE:-$(dirname -- "${BASH_SOURCE[0]}")/modulschnittstelle.py}"
+python3 -IB "$interface" --faxwahl-intern "$ENVFILE" "$EXT" "${BASH_SOURCE[0]}"
 
 printf '\n#tryinclude "/etc/asterisk/extensions-kfx-telefonie.conf"\n' >>"$EXT"
 if [[ "${KFX_KEEP_PHONE:-n}" == y && -s /etc/asterisk/extensions-kienzlefon.conf ]]; then

@@ -273,7 +273,10 @@ esac
               echo "Refresh Interval: 300 seconds"
               echo "Number of entries: $(cat "$TEST_HOST/dns-entries")" ;;
           "core show channels count") echo "${TEST_CHANNELS:-0} active channels" ;;
-          "dialplan show fax-out") echo "Context fax-out" ;;
+          "dialplan show fax-out") echo "Context fax-out"
+              if [ -f "$TEST_HOST/etc/asterisk/extensions.conf" ]; then
+                  cat "$TEST_HOST/etc/asterisk/extensions.conf"
+              fi ;;
           "core show settings") echo "Data directory: $TEST_HOST/var/lib/asterisk" ;;
           "queue show praxis")
               if [ -f "$TEST_HOST/queue-unavailable" ]; then echo "No such queue"
@@ -478,6 +481,7 @@ esac
         config = self.host / "etc/asterisk/pjsip.conf"
         self.assertIn("exten => 49305550101,1,Goto(fax-in,0305550101,1)",
                       (config.parent / "extensions.conf").read_text())
+        self.assertIn("Set(NORM=+${EXTEN})", (config.parent / "extensions.conf").read_text())
         before = config.read_text()
         for value in ("username=alias@example.invalid", "contact_user=+49305550101", "password=test",
                       "client_uri=sip:+49305550101@tel.t-online.de", "server_uri=sip:tel.t-online.de"):
@@ -720,7 +724,7 @@ echo "$*" >>"$TEST_BLOCKED"; exit 90''')
         for script in self.cache.glob("*.sh"):
             script.write_text('echo "$0" >>"$TEST_TRACE"\n')
         (self.cache / "extensions.sh").write_text(
-            'echo "[fax-out]" >"$TEST_HOST/etc/asterisk/extensions.conf"\n')
+            '# KFX_FAX_FORMATS=1\necho "[fax-out]" >"$TEST_HOST/etc/asterisk/extensions.conf"\n')
         bootstrap = self.cwd / "kienzlefax-installer.sh"
         shutil.copyfile(self.package / bootstrap.name, bootstrap)
         answers = [
