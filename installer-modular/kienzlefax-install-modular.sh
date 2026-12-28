@@ -818,6 +818,8 @@ provider_defaults(){
       ;;
     telekom)
       domain="tel.t-online.de"
+      # Die Telekom verlangt mindestens 1620 Sekunden.
+      expiration="1800"
       ;;
     sipgate)
       domain="sipgate.de"

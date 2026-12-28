@@ -177,24 +177,33 @@ class KombiTests(unittest.TestCase):
                 echo "healthy/sip:test x Registered"
                 if [ "$PHASE" = healthy ] || [ "$PHASE" = cli-down ] ||
                    { [ "$PHASE" = retry ] && [ -f "$TEST_HOST/retry" ]; } ||
-                   { [ "$PHASE" = restart ] && [ -f "$TEST_HOST/restarted" ]; }; then
+                   { [ "$PHASE" = restart ] && [ -f "$TEST_HOST/restarted" ]; } ||
+                   { [ "$PHASE" = telekom ] && [ -f "$TEST_HOST/started" ] && [ ! -f "$TEST_HOST/forbidden" ]; }; then
                     echo "phone/sip:test x Registered"
-                else echo "phone/sip:test x Rejected"; fi ;;
-            "pjsip send register "*) echo "$2" >>"$TEST_TRACE"; touch "$TEST_HOST/retry" ;;
+                else echo "phone/sip:test x Rejected"; fi
+                # Die eigene Anmeldung nach dem Start braucht einen Moment.
+                if [ -f "$TEST_HOST/restarted" ]; then touch "$TEST_HOST/started"; fi ;;
+            "pjsip send register "*) echo "$2" >>"$TEST_TRACE"; touch "$TEST_HOST/retry"
+                if [ -f "$TEST_HOST/restarted" ]; then touch "$TEST_HOST/forbidden"; fi ;;
             "core show channels count") echo "3 active channels" ;;
         esac''')
-        for phase in ("healthy", "retry", "restart", "outage", "cli-down"):
+        for phase in ("healthy", "retry", "restart", "telekom", "outage", "cli-down"):
             with self.subTest(phase=phase):
                 self.env["PHASE"] = phase
                 self.trace.write_text("")
-                for marker in ("retry", "restarted"):
+                for marker in ("retry", "restarted", "started", "forbidden"):
                     (self.host / marker).unlink(missing_ok=True)
                 out = self.shell(self.package / MOD / "pjsip-provider.sh", "--check-registrations",
                                  "healthy", "phone", success=phase != "outage")
                 trace = self.trace.read_text().splitlines()
                 self.assertNotIn("pjsip send register healthy", trace)
-                self.assertEqual("pjsip send register phone" in trace, phase in ("retry", "restart", "outage"))
-                self.assertEqual(trace.count("restart asterisk"), int(phase in ("restart", "outage", "cli-down")))
+                self.assertEqual(trace.count("pjsip send register phone"),
+                                 int(phase in ("retry", "restart", "telekom", "outage")))
+                self.assertEqual(trace.count("restart asterisk"),
+                                 int(phase in ("restart", "telekom", "outage", "cli-down")))
+                if "restart asterisk" in trace:
+                    # Nach dem Neustart nur warten, sonst sperrt ein 403 die Anmeldung.
+                    self.assertEqual(trace[-1], "restart asterisk")
                 if phase == "outage":
                     self.assertIn("weiterhin gestört", out)
 
@@ -462,7 +471,8 @@ esac
         self.assertNotIn("[fax-out]", (etc / "extensions.conf").read_text())
         phone = (etc / "pjsip-kfx-telefonie.conf").read_text()
         for value in ("username=anonymous@t-online.de", "client_uri=sip:+49305550101@tel.t-online.de",
-                      "realm=tel.t-online.de", "md5_cred=", "from_user=+49305550101", "line=yes"):
+                      "realm=tel.t-online.de", "md5_cred=", "from_user=+49305550101", "line=yes",
+                      "expiration=1800"):
             self.assertIn(value, phone)
         self.assertNotIn("anonymous@t-online.de@", phone)
         local = (etc / "extensions-kfx-telefonie.conf").read_text()
@@ -484,7 +494,8 @@ esac
         self.assertIn("Set(NORM=+${EXTEN})", (config.parent / "extensions.conf").read_text())
         before = config.read_text()
         for value in ("username=alias@example.invalid", "contact_user=+49305550101", "password=test",
-                      "client_uri=sip:+49305550101@tel.t-online.de", "server_uri=sip:tel.t-online.de"):
+                      "client_uri=sip:+49305550101@tel.t-online.de", "server_uri=sip:tel.t-online.de",
+                      "expiration=1800"):
             self.assertIn(value, before)
         self.envfile.write_text("\n".join(line for line in self.envfile.read_text().splitlines()
                                          if not line.startswith(("KFX_KIM_", "KFX_FAX_ENABLED="))) + "\n")

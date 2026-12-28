@@ -125,9 +125,9 @@ check_registrations() {
   if wait_for_registrations 30 "$@"; then return 0; fi
   restart_provider_asterisk "SIP-Registrierung nach erneutem Anmelden weiter gestört"
   timeout 90 asterisk -rx "core waitfullybooted"
-  missing="$(missing_registrations "$@")" || return 1
-  [[ -n "$missing" ]] || return 0
-  request_missing_registrations "$missing"
+  # Nach dem Start meldet sich Asterisk selbst an. "pjsip send register" meldet
+  # zuerst ab: Die Telekom lehnt das ohne bestehende Anmeldung mit 403 ab, und
+  # Asterisk versucht es erst nach forbidden_retry_interval erneut.
   wait_for_registrations 45 "$@" || { echo "ERROR: SIP-Registrierung nach Neustart weiterhin gestört." >&2; return 1; }
 }
 
